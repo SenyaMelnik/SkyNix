@@ -29,11 +29,11 @@ const {
 // ============================================================
 // SKY NIX
 // main.js
-// Version 2.2.0
+// Version 2.2.1
 // ============================================================
 
 // CONFIG
-const APP_VERSION = "2.2.0";
+const APP_VERSION = "2.2.1";
 const WORKER_URL = "https://discord.skynix.workers.dev";
 const TELEGRAM_WORKER_URL = "https://skynix-moderation.skynix.workers.dev";
 const DISCORD_LOGIN_URL = "https://discord.skynix.workers.dev/api/discord/login";
@@ -46,6 +46,14 @@ const MINECRAFT_HOST = "play.skynix";
 
 // Адрес туннеля playit.gg — приложение узнаёт его IP при настройке
 const MINECRAFT_TUNNEL_HOST = "vivo-rewrite.tun.ply.gg";
+
+// Прямой адрес с SRV-записью в DNS домена skynix-team.ru: игрок вводит его в Minecraft,
+// клиент сам находит туннель. Без hosts, без локального перехода и без лишнего звена.
+const MINECRAFT_DOMAIN = "play.skynix-team.ru";
+
+// Если прямой адрес ещё не готов, используется локальный переход.
+// Адрес 127.77.0.1 (а не 127.0.0.1), чтобы не занимать порт, нужный другим программам.
+const MINECRAFT_LOOPBACK = "127.77.0.1";
 
 // HOSTS
 const HOSTS = path.join(
@@ -1729,6 +1737,23 @@ ipcMain.handle(
         let minecraftLine = "";
 
         try {
+            // Лучший вариант: прямой адрес через DNS, ничего не меняется на компьютере
+            if (await domainReady()) {
+                stopMinecraftProxy();
+                saveMinecraftProxyFlag(false);
+
+                clipboard.writeText(MINECRAFT_DOMAIN);
+
+                return {
+                    success: true,
+                    direct: true,
+                    hostsUpdated: false,
+                    address: MINECRAFT_DOMAIN,
+                    message:
+                        "Прямой адрес готов. Ничего запускать не нужно."
+                };
+            }
+
             const plan = await planMinecraft();
 
             clipboard.writeText(MINECRAFT_TUNNEL_HOST);
@@ -3027,6 +3052,97 @@ let minecraftProxy = null;
 
 let tunnelTargetCache = { at: 0, value: null };
 
+let domainReadyCache = { at: 0, value: false };
+
+let srvLastGood = {};
+
+// SRV через DNS-over-HTTPS (на случай, когда системный резолвер Node не отвечает)
+async function resolveSrvDoh(name) {
+    const providers = [
+        "https://cloudflare-dns.com/dns-query?type=SRV&name=",
+        "https://dns.google/resolve?type=SRV&name="
+    ];
+
+    for (const base of providers) {
+        try {
+            const response = await fetch(base + encodeURIComponent(name), {
+                headers: { accept: "application/dns-json" },
+                signal: AbortSignal.timeout(4000)
+            });
+            const data = await response.json();
+            const list = (data.Answer || [])
+                .filter(a => a.type === 33 && typeof a.data === "string")
+                .map(a => {
+                    const parts = a.data.trim().split(/\s+/);
+                    return {
+                        priority: Number(parts[0]),
+                        weight: Number(parts[1]),
+                        port: Number(parts[2]),
+                        name: String(parts[3] || "").replace(/\.$/, "")
+                    };
+                })
+                .filter(r => r.name && r.port > 0 && r.port < 65536);
+
+            if (list.length) return list;
+        }
+        catch {
+            // пробуем следующий
+        }
+    }
+
+    return [];
+}
+
+// Возвращает { records, via } : системный DNS, затем DoH, затем последний рабочий результат
+async function resolveSrvSmart(name) {
+    try {
+        const records = await Promise.race([
+            require("dns").promises.resolveSrv(name),
+            new Promise((resolve, reject) => setTimeout(() => reject(new Error("timeout")), 3500))
+        ]);
+
+        if (records && records.length) {
+            srvLastGood[name] = records;
+            return { records, via: "dns" };
+        }
+    }
+    catch {
+        // идём дальше
+    }
+
+    const doh = await resolveSrvDoh(name);
+
+    if (doh.length) {
+        srvLastGood[name] = doh;
+        return { records: doh, via: "doh" };
+    }
+
+    if (srvLastGood[name]) return { records: srvLastGood[name], via: "cache" };
+
+    return { records: [], via: "none" };
+}
+
+// Есть ли у прямого адреса SRV-запись (то есть он уже настроен в DNS)
+async function domainReady() {
+    if (Date.now() - domainReadyCache.at < 60 * 1000) {
+        return domainReadyCache.value;
+    }
+
+    let ok = false;
+
+    try {
+        const found = await resolveSrvSmart("_minecraft._tcp." + MINECRAFT_DOMAIN);
+        ok = found.records.length > 0;
+    }
+    catch {
+        ok = false;
+    }
+
+    domainReadyCache = { at: Date.now(), value: ok };
+
+    return ok;
+}
+
 async function getTunnelTarget() {
     if (
         tunnelTargetCache.value &&
@@ -3037,24 +3153,38 @@ async function getTunnelTarget() {
 
     let value = {
         host: MINECRAFT_TUNNEL_HOST,
-        port: 25565
+        port: 25565,
+        via: "none"
     };
 
     try {
-        const records =
-            await require("dns").promises.resolveSrv(
-                "_minecraft._tcp." + MINECRAFT_TUNNEL_HOST
-            );
+        // Сначала основной адрес (если сервер напрямую), потом старый туннель
+        let found = await resolveSrvSmart("_minecraft._tcp." + MINECRAFT_DOMAIN);
 
-        if (records && records.length) {
+        if (!found.records.length) {
+            found = await resolveSrvSmart("_minecraft._tcp." + MINECRAFT_TUNNEL_HOST);
+        }
+
+        if (found.records.length) {
             value = {
-                host: records[0].name,
-                port: Number(records[0].port)
+                host: found.records[0].name,
+                port: Number(found.records[0].port),
+                via: found.via
             };
         }
     }
     catch (error) {
-        // Нет SRV — используем обычный адрес и порт 25565
+        // Нет SRV: используем обычный адрес и порт 25565
+    }
+
+    // Сразу берём IPv4: попытка через IPv6 у части сетей даёт задержки и обрывы
+    try {
+        const found = await require("dns").promises.lookup(value.host, { family: 4 });
+
+        if (found && found.address) value = Object.assign({}, value, { ip: found.address });
+    }
+    catch {
+        // оставляем имя узла
     }
 
     tunnelTargetCache = {
@@ -3074,11 +3204,26 @@ function startMinecraftProxy() {
         const server = net.createServer(client => {
             getTunnelTarget()
                 .then(target => {
+                    // Без этого Windows копит мелкие пакеты Minecraft (алгоритм Нейгла),
+                    // и из-за этого пинг прыгает на десятки и сотни миллисекунд
+                    client.setNoDelay(true);
+                    client.setKeepAlive(true, 30000);
+
                     const upstream =
                         net.createConnection({
-                            host: target.host,
+                            host: target.ip || target.host,
                             port: target.port
                         });
+
+                    upstream.setNoDelay(true);
+                    upstream.setKeepAlive(true, 30000);
+
+                    // туннель не отвечает: не держим игрока бесконечно
+                    upstream.setTimeout(10000, () => {
+                        if (upstream.connecting) close();
+                    });
+
+                    upstream.on("connect", () => upstream.setTimeout(0));
 
                     const close = () => {
                         client.destroy();
@@ -3125,7 +3270,7 @@ function startMinecraftProxy() {
 
         server.listen(
             MINECRAFT_LOCAL_PORT,
-            "127.0.0.1",
+            MINECRAFT_LOOPBACK,
             () => {
                 started = true;
                 minecraftProxy = server;
@@ -3134,6 +3279,15 @@ function startMinecraftProxy() {
             }
         );
     });
+}
+
+function stopMinecraftProxy() {
+    try {
+        if (minecraftProxy) minecraftProxy.close();
+    }
+    catch {}
+
+    minecraftProxy = null;
 }
 
 function minecraftProxyFlagPath() {
@@ -3163,7 +3317,10 @@ function startMinecraftProxyIfEnabled() {
         );
 
         if (flag && flag.enabled) {
-            startMinecraftProxy();
+            // Прямой адрес готов: переход не нужен, порт 25565 остаётся свободным
+            domainReady().then(ready => {
+                if (!ready) startMinecraftProxy();
+            }).catch(() => startMinecraftProxy());
         }
     }
     catch (error) {
@@ -3178,7 +3335,7 @@ async function planMinecraft() {
         saveMinecraftProxyFlag(true);
 
         return {
-            ip: "127.0.0.1",
+            ip: MINECRAFT_LOOPBACK,
             proxy: true
         };
     }
@@ -3260,6 +3417,30 @@ ipcMain.handle(
             { nick: String(nick || "") }
         )
     ).nick
+);
+
+ipcMain.handle(
+    "minecraft-access-get",
+    async () => await discordApiGet("/api/discord/minecraft-access")
+);
+
+ipcMain.handle(
+    "minecraft-access-set",
+    async (event, payload) => {
+        const body = payload && typeof payload === "object" ? payload : {};
+
+        return await discordApiPost(
+            "/api/discord/minecraft-access",
+            {
+                action: String(body.action || ""),
+                nick: String(body.nick || ""),
+                hours: Number(body.hours || 0),
+                reason: String(body.reason || ""),
+                state: String(body.state || ""),
+                note: String(body.note || "")
+            }
+        );
+    }
 );
 
 // ============================================================
@@ -3523,20 +3704,40 @@ ipcMain.handle("minecraft-status", async () => {
     try {
         const target = await getTunnelTarget();
         const tried = [target.host + ":" + target.port];
-        let result = await pingMinecraftOnce(target.host, target.port);
+        let result = await pingMinecraftOnce(target.ip || target.host, target.port);
+        let method = "tunnel";
 
         // Запасной путь: сервер на этом же компьютере
         if (!result || !result.online) {
             const local = await pingMinecraftOnce("127.0.0.1", 25565);
             tried.push("127.0.0.1:25565");
-            if (local && local.online) result = local;
+            if (local && local.online) { result = local; method = "local"; }
         }
 
-        value = result && result.online
-            ? result
-            : { online: false, error: (result && result.error) || "unknown", tried };
+        if (result && result.online) {
+            value = Object.assign({}, result, { method, dns: target.via, port: target.port });
+        }
+        else {
+            // Различаем: нет записи в DNS, или записи есть, а сервер не отвечает
+            const noDns = target.via === "none";
+            value = {
+                online: false,
+                error: noDns ? "nodns" : ((result && result.error) || "unknown"),
+                tried,
+                dns: target.via,
+                port: target.port
+            };
+        }
     } catch (error) {
         value = { online: false, error: String(error && error.message || error) };
+    }
+
+    // Заметка Архонта: сервер выключен / когда включится
+    try {
+        const access = await discordApiGet("/api/discord/minecraft-access");
+        if (access && access.server) value = Object.assign({}, value, { server: access.server });
+    } catch {
+        // без входа или без связи просто не показываем заметку
     }
 
     minecraftStatusCache = { at: Date.now(), value };

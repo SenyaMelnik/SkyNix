@@ -905,6 +905,18 @@
                 )
             ).nick,
 
+        "minecraft-access-get": async () =>
+            await discordRequest("/api/discord/minecraft-access", { method: "GET" }),
+
+        "minecraft-access-set": async payload =>
+            await discordRequest(
+                "/api/discord/minecraft-access",
+                {
+                    method: "POST",
+                    body: JSON.stringify(payload && typeof payload === "object" ? payload : {})
+                }
+            ),
+
         "open-application": async url => {
 
             await openUrl(String(url || ""));
