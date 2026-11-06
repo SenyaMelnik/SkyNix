@@ -13,7 +13,7 @@
 
     const WORKER_URL = "https://discord.skynix.workers.dev";
     const TELEGRAM_WORKER_URL = "https://skynix-moderation.skynix.workers.dev";
-    const WIKI_URL = "https://wiki.skynix.workers.dev";
+    const WIKI_URL = "https://wiki.skynix-team.ru";
     const GITHUB_REPO = "SenyaMelnik/SkyNix";
 
     const SESSION_KEY = "skynix_discord_session";   // тот же ключ, что в index.html
