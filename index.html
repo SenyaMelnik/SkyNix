@@ -548,7 +548,7 @@ button:disabled {
 
 </style>
 
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700&display=swap">
 <style id="skynix-theme">
 /* ====== SkyNix 2.0 · Glass ====== */
 :root{--violet:#6d4aff;--blue:#3b82f6;--glass:rgba(var(--ov),.06);--line:rgba(var(--ov),.12);--muted:#a9aee0;--text:#eef0ff}
@@ -789,6 +789,81 @@ html[data-theme="light"] .g-chip.ok{color:#1f8f4a}html[data-theme="light"] .g-er
 .g-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
 .g-log-row .g-pickchips{margin-top:6px}
 @media (max-width:520px){.g-trio{grid-template-columns:1fr 1fr 1fr;gap:6px}}
+
+/* ====== SkyNix 2.3 · чистовой слой ======
+   Один плоский акцент на тему, спокойные поверхности, без свечения и градиентов.
+   Заглавные подписи и фирменные сине-фиолетовые тона сохранены. */
+:root{--accent:#5b6cff;--accent-hover:#6f7eff;--surface:rgba(var(--ov),.045);--side:#0d0e1f;--bg:#0b0c1b}
+html[data-theme="dark"]{--accent:#4f73f5;--accent-hover:#6586f7;--side:#121318}
+html[data-theme="light"]{--accent:#5b43e8;--accent-hover:#6d57ee;--surface:#ffffff;--side:#f7f8fd}
+html[data-theme="gold"]{--accent:#d99a00;--accent-hover:#e8aa14;--side:#120e06}
+html[data-theme="lime"]{--accent:#3fbf4a;--accent-hover:#52cf5c;--side:#08130c}
+
+body{background:var(--bg);font-variant-numeric:tabular-nums}
+.g-orbs{display:none}
+#sidebar{background:var(--side);backdrop-filter:none;-webkit-backdrop-filter:none;animation-duration:.25s}
+.g-brand{background:none;-webkit-background-clip:border-box;background-clip:border-box;-webkit-text-fill-color:currentColor;color:var(--text-strong);animation:none;font-weight:700;letter-spacing:.02em}
+
+.g-nav{font-weight:600;transition:background .15s,color .15s}
+.g-nav:hover{transform:none;background:rgba(var(--ov),.07)}
+.g-nav:hover svg{transform:none}
+.g-nav.active{background:var(--accent);box-shadow:none}
+
+.g-btn.primary,.discord-login,.modal-actions button:last-child,.g-tab.active,.g-switch.on,.g-badge,.g-seg button.on{background:var(--accent);box-shadow:none;border-color:transparent}
+.g-btn{font-weight:600;transition:background .15s,border-color .15s,opacity .15s}
+.g-btn::after{display:none}
+.g-btn:hover{transform:none}
+.g-btn:active{transform:none;opacity:.9}
+.g-btn.primary:hover{background:var(--accent-hover)}
+.g-btn:disabled{opacity:.55;cursor:default}
+.g-bar i.danger{background:#ff5d73}
+
+.g-hero-w{background:var(--surface)}
+.g-av{background:var(--accent);box-shadow:none}
+.g-tl::before{background:rgba(var(--ov),.14)}
+.g-card{background:var(--surface);backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:none;transition:border-color .15s}
+.g-card:hover{transform:none;box-shadow:none;border-color:rgba(var(--ov),.24)}
+.g-win{backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:0 24px 64px rgba(0,0,0,.45);animation:pop .2s cubic-bezier(.2,.8,.2,1) both}
+.modal-overlay.visible .modal,.g-modal{animation:pop .2s cubic-bezier(.2,.8,.2,1) both}
+.discord-menu{backdrop-filter:none;-webkit-backdrop-filter:none;animation:pop .18s cubic-bezier(.2,.8,.2,1) both}
+.discord-green .status-dot{animation:none}
+@keyframes cardIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes pop{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+.g-hero h1{font-weight:700;letter-spacing:0}
+.g-win-head h2{font-weight:700}
+.g-card-title,.g-sec h3,.g-field-label,.g-set-title{font-weight:700;letter-spacing:.06em}
+.g-row b,.g-badge,.discord-login{font-weight:600}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* ====== Сборки ====== */
+.bd-toolbar{display:flex;gap:10px;align-items:center;margin:14px 0 4px}
+.bd-list{display:grid;gap:12px;margin-top:14px}
+.bd-card{padding:16px 18px;border-radius:16px;background:var(--surface);border:1px solid var(--line)}
+.bd-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.bd-name{font-size:17px;font-weight:700;color:var(--text-strong)}
+.bd-tag{flex:none;padding:3px 10px;border-radius:20px;border:1px solid var(--line);font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--text-soft)}
+.bd-tag.new{background:var(--accent);border-color:transparent;color:var(--on-accent)}
+.bd-tag.upd{border-color:var(--accent);color:var(--accent2)}
+.bd-meta{display:flex;flex-wrap:wrap;gap:8px 20px;margin:10px 0 12px}
+.bd-meta-item{display:flex;flex-direction:column;gap:2px;font-size:14px}
+.bd-k{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.bd-desc{margin:0 0 12px;font-size:14px;line-height:1.5;color:var(--text-soft)}
+.bd-mods{margin:0 0 14px}
+.bd-mods summary{cursor:pointer;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.bd-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;max-height:150px;overflow-y:auto;padding-right:4px}
+.bd-chip{padding:3px 10px;border-radius:8px;background:rgba(var(--ov),.07);font-size:12px;color:var(--text-soft)}
+.bd-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.bd-actions .bd-spacer{flex:1}
+.bd-status{flex-basis:100%;font-size:13px;color:var(--muted)}
+.bd-status.err{color:#ff7b8e}
+.bd-progress{display:none;flex-basis:100%;height:6px;border-radius:6px;background:rgba(var(--ov),.1);overflow:hidden}
+.bd-progress i{display:block;height:100%;width:0;background:var(--accent);transition:width .15s linear}
+.bd-note{margin:6px 0 0;font-size:12px;color:var(--muted)}
+.bd-form-actions{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}
+.bd-form-msg{margin-top:10px;font-size:13px;color:#ff7b8e;min-height:18px}
+.bd-mods-area{min-height:140px}
+
 </style>
 </head>
 
@@ -877,7 +952,7 @@ try{if(typeof require==="function"){require("electron").ipcRenderer.on("window-s
     "Вступить в команду":"Join the team","Подать заявку в команду":"Apply to the team","Подайте заявку и дождитесь решения модерации.":"Submit an application and wait for moderation's decision.","Проверка заявки":"Application check","Бот для проверки заявки":"Application checking bot","Бот проверит вашу заявку и напишет результат.":"The bot will review your application and send the result.","Форма заявки:":"Application form:",
     "Запускать вместе с Windows":"Launch with Windows","Приложение стартует свёрнутым в трей, и уведомления приходят сразу.":"The app starts minimized to the tray and notifications arrive right away.",
     "Сворачивать в трей при закрытии":"Minimize to tray on close","Крестик не закрывает приложение: оно продолжает присылать уведомления. Выйти можно через значок в трее.":"The X button does not close the app: it keeps delivering notifications. Quit from the tray icon.",
-    "Версия 2.2.1":"Version 2.2.1","Прямой адрес готов":"Direct address ready","Введите этот адрес в Minecraft. Приложение запускать не нужно, пинг ниже.":"Enter this address in Minecraft. You do not need to keep the app running, and ping is lower.","Укажите ник, с которым вы заходите на сервер. По нему вам открывается доступ. Ник должен совпадать с игровым до каждой буквы, включая большие и маленькие.":"Enter the nickname you use on the server. It grants you access. It must match your in-game name exactly, including upper and lower case.","Не ответили в опросах":"Did not answer the polls","Проголосовали все.":"Everyone voted.","Новобранцы":"Recruits","Не нашли человека? Введите вручную":"Can't find someone? Enter manually","Добавить":"Add","Для использования привяжите Telegram к своему профилю в приложении.":"To use this, link Telegram to your profile in the app.",
+    "Версия 2.3.0":"Version 2.3.0","Прямой адрес готов":"Direct address ready","Введите этот адрес в Minecraft. Приложение запускать не нужно, пинг ниже.":"Enter this address in Minecraft. You do not need to keep the app running, and ping is lower.","Укажите ник, с которым вы заходите на сервер. По нему вам открывается доступ. Ник должен совпадать с игровым до каждой буквы, включая большие и маленькие.":"Enter the nickname you use on the server. It grants you access. It must match your in-game name exactly, including upper and lower case.","Не ответили в опросах":"Did not answer the polls","Проголосовали все.":"Everyone voted.","Новобранцы":"Recruits","Не нашли человека? Введите вручную":"Can't find someone? Enter manually","Добавить":"Add","Для использования привяжите Telegram к своему профилю в приложении.":"To use this, link Telegram to your profile in the app.",
     "Доступ на сервер":"Server access","Временный доступ и чёрный список":"Temporary access and blacklist","Состояние сервера":"Server state","Авто (по ответу сервера)":"Auto (by server reply)","Выключен":"Off","Включён":"On","Состояние":"State","Заметка для всех":"Note for everyone","Например: включим сегодня в 18:00 по МСК":"For example: we turn it on today at 18:00 MSK","Сохранить":"Save","Временный доступ":"Temporary access","Для тех, у кого нет роли. Ник войдёт в вайтлист сам и пропадёт после срока.":"For people without a role. The nick joins the whitelist by itself and is removed when time runs out.","Ник в Minecraft":"Minecraft nick","Срок":"Duration","6 часов":"6 hours","1 день":"1 day","3 дня":"3 days","7 дней":"7 days","30 дней":"30 days","Без срока":"No limit","Выдать доступ":"Grant access","Убрать":"Remove","Сейчас никого.":"Nobody right now.","Чёрный список":"Blacklist","Этих ников на сервере не будет, даже если у человека есть роль.":"These nicks will not be on the server, even if the person has a role.","Причина (по желанию)":"Reason (optional)","Причина":"Reason","Заблокировать":"Block","Снять блокировку":"Unblock","Список пуст.":"The list is empty.","без срока":"no limit","Сервер выключен":"Server is off","Сейчас сервер не работает. Когда включим, статус станет зелёным.":"The server is not running now. When we turn it on, the status turns green.","Сервер должен быть включён, но не отвечает. Возможно, он запускается.":"The server should be on, but does not answer. It may be starting.","не удалось найти адрес туннеля (DNS), проверьте интернет":"could not find the tunnel address (DNS), check your internet","Управление сервером":"Server control","Журнал действий":"Action log","Все действия и изменения предупреждений":"All actions and warning changes","Добавлен в список":"Added to list","Удалён из списка":"Removed from list","Изменено число предупреждений":"Warning count changed","Изменён лимит":"Limit changed","Число предупреждений":"Warning count","Лимит предупреждений":"Warning limit","Кто изменил:":"Changed by:","Журнал доступен только Архонту.":"The log is available to the Archon only.","Съёмки":"Shoots","Стрим":"Stream","Провести съёмки":"Host a shoot","Провести съёмки (без проверки)":"Host a shoot (no review)","Сообщение и опрос сразу уйдут в выбранные группы Telegram.":"The message and poll will go straight to the selected Telegram groups.","Заполните форму — заявка уйдёт Архонту на проверку.":"Fill in the form — the request goes to the Archon for review.","День":"Day","Месяц":"Month","Год":"Year","Часы":"Hours","Минуты":"Minutes","Часовой пояс":"Time zone","по МСК":"Moscow time","Января":"January","Февраля":"February","Марта":"March","Апреля":"April","Мая":"May","Июня":"June","Июля":"July","Августа":"August","Сентября":"September","Октября":"October","Ноября":"November","Декабря":"December","Что снимаем":"What are we shooting","Например: новый ролик про SkyNix":"For example: a new SkyNix video","Кто сможет прийти?":"Who can come?","Загружаю список…":"Loading the list…","Из SkyNix":"From SkyNix","Из новобранцев":"From recruits","Выбрать всех":"Select all","Снять выбор":"Clear selection","Список пока пуст.":"The list is empty for now.","Куда отправить":"Send to","Группа SkyNix":"SkyNix group","Группа новобранцев":"Recruits group","Отправить в Telegram":"Send to Telegram","Отправить на проверку":"Submit for review","Напишите, что снимаем.":"Write what we are shooting.","Выберите хотя бы одного человека.":"Choose at least one person.","Выберите, куда отправить.":"Choose where to send.","✅ Отправлено":"✅ Sent","✅ Заявка отправлена":"✅ Request sent","Сообщение и опрос опубликованы в новостях выбранных групп.":"The message and poll were published in the news of the selected groups.","Архонт её проверит. Когда будет решение — придёт уведомление.":"The Archon will review it. You will get a notification with the decision.","Заявки на съёмки":"Shoot requests","Загружаю…":"Loading…","Новых заявок нет.":"No new requests.","Все заявки обработаны.":"All requests are processed.","Опрос уже не успеть создать: до начала меньше 15 минут. Можно только отказать.":"Too late for a poll: less than 15 minutes to the start. You can only reject.","В группу SkyNix":"To the SkyNix group","В группу новобранцев":"To the recruits group","Причина отказа":"Rejection reason","Подтвердить отказ":"Confirm rejection","Укажите причину отказа.":"Enter a rejection reason.","Отправить":"Send","Отказать":"Reject","Написать в новости":"Post to news","Сообщение отправится от имени бота.":"The message will be sent as the bot.","Текст новости":"News text","Текст":"Text","Напишите текст.":"Write some text.","Telegram · SkyNix":"Telegram · SkyNix","Telegram · Новобранцы":"Telegram · Recruits","Сразу в группы, без проверки":"Straight to the groups, no review","Отправить заявку Архонту":"Send a request to the Archon","Одобрить или отказать":"Approve or reject","Сообщение от имени бота":"Message as the bot","Мои заявки":"My requests","одобрено":"approved","отклонено":"rejected","на проверке":"under review","Проведение съёмок одобрено":"Shoot approved","В проведении съёмок отказано":"Shoot rejected","Новая заявка на съёмки":"New shoot request",
 "Модерация:":"Moderation:",
     "Данные модерации отсутствуют.":"No moderation data.","Данные о предупреждениях пока не загружены.":"Warning data has not loaded yet.","Не удалось выполнить запрос.":"Could not complete the request.","Не удалось загрузить историю.":"Could not load history.","Не удалось загрузить предупреждения.":"Could not load warnings.",
@@ -897,6 +972,7 @@ try{if(typeof require==="function"){require("electron").ipcRenderer.on("window-s
     "Заявка принята":"Application accepted","Заявка отклонена":"Application rejected","Заявка на рассмотрении":"Application under review","Информация по заявке":"Application update",
     "Снят мут":"Mute lifted","Выдан мут":"Mute issued","Выдан бан":"Ban issued","Снят бан":"Ban lifted","Вам выдан мут":"You were muted","Вам выдан бан":"You were banned","Вам снят мут":"Your mute was lifted","Вам снят бан":"Your ban was lifted",
     "Модератор:":"Moderator:","Действие":"Action","Платформа":"Platform","Все действия":"All actions","Все платформы":"All platforms","Все модераторы":"All moderators","Период":"Period","За всё время":"All time","Сегодня":"Today","7 дней":"7 days","30 дней":"30 days",
+    "Сборки":"Builds","Новая сборка":"New build","Изменить сборку":"Edit build","Добавить сборку":"Add build","Готовые Minecraft-сборки SkyNix: моды, ресурспаки и шейдеры. Файл сохраняется в папку «Загрузки».":"Ready-made SkyNix Minecraft builds: mods, resource packs and shaders. The file is saved to your Downloads folder.","Загружаю список…":"Loading the list…","Сборок пока нет.":"No builds yet.","Сборок пока нет. Нажмите «Добавить сборку».":"No builds yet. Press “Add build”.","Скачать":"Download","Скачать ещё раз":"Download again","Открыть папку":"Open folder","Новое":"New","Обновлено":"Updated","Загрузчик":"Loader","Версия":"Version","Размер":"Size","Дата":"Date","Версия Minecraft":"Minecraft version","Версия сборки":"Build version","Файл сборки":"Build file","Моды":"Mods","Название":"Name","Описание":"Description","Выбрать .zip…":"Choose .zip…","Заменить файл…":"Replace file…","Файл не выбран.":"No file chosen.","Текущий файл останется без изменений.":"The current file stays unchanged.","Если выбрать .zip, список возьмётся из папки mods внутри архива.":"If you choose a .zip, the list is taken from the mods folder inside the archive.","Изменить":"Edit","Удалить":"Delete","Точно удалить?":"Really delete?","Отмена":"Cancel","Сохранить":"Save","Укажите название.":"Enter a name.","Укажите версию Minecraft.":"Enter the Minecraft version.","Укажите версию сборки.":"Enter the build version.","Выберите .zip файл сборки.":"Choose the build .zip file.","Отправлено":"Sent","Заявка отправлена":"Request sent","Не отправлено":"Not sent",
     "Поиск по участнику или причине":"Search by member or reason","Записей:":"Entries:","Журнал пока пуст. Записываются действия, выполненные после обновления.":"The log is empty. Actions are recorded from the update onward.",
     "Ничего не найдено по фильтрам.":"Nothing matches the filters.","Журнал доступен только модераторам.":"The log is available to moderators only.","Не удалось загрузить журнал.":"Could not load the log.",
     "Цель:":"Target:","Дата":"Date","Недавние":"Recent","Все":"All"
@@ -1118,7 +1194,7 @@ try{if(typeof require==="function"){require("electron").ipcRenderer.on("window-s
 
 
 <div class="version">
-    Версия 2.2.1
+    Версия 2.3.0
 </div>
 
 
@@ -1551,13 +1627,13 @@ const WORKER_URL =
     "https://discord.skynix.workers.dev";
 
 const WIKI_URL =
-    "https://wiki.skynix.workers.dev";
+    "https://wiki.skynix-team.ru";
 
 const YOUTUBE_URL =
     "https://www.youtube.com/@SenyaMelnik_Games";
 
 const APPLICATION_URL =
-    "https://forms.gle/gtYFhD5UeHycSRAb8";
+    "https://skynix-team.ru";
 
 const APPLICATION_BOT_URL =
     "https://t.me/Applications_SkyNix_BOT";
@@ -2009,7 +2085,7 @@ function showDiscordStatus(session) {
         );
 
         text.textContent =
-            "🔰 Новобранец SkyNix";
+            "Новобранец SkyNix";
 
         login.style.display =
             "none";
@@ -2028,14 +2104,14 @@ function showDiscordStatus(session) {
     ) {
 
         text.textContent =
-            `✅ Участник SkyNix (${session.role})`;
+            `Участник SkyNix (${session.role})`;
 
     }
 
     else {
 
         text.textContent =
-            "✅ Участник SkyNix";
+            "Участник SkyNix";
 
     }
 
@@ -4681,7 +4757,7 @@ function toggleDiscordMenu() {
 
                 body.textContent = "";
 
-                body.appendChild(gEl("div", "g-chip ok", archon ? "✅ Отправлено" : "✅ Заявка отправлена"));
+                body.appendChild(gEl("div", "g-chip ok", archon ? "Отправлено" : "Заявка отправлена"));
 
                 body.appendChild(gEl("p", "g-text", archon
                     ? "Сообщение и опрос опубликованы в новостях выбранных групп."
@@ -5162,7 +5238,7 @@ function toggleDiscordMenu() {
 
                 const names = { main: "Telegram · SkyNix", recruits: "Telegram · Новобранцы", discord: "Discord" };
 
-                const lines = (res.results || []).map(r => (r.ok ? "✅ " : "❌ ") + names[r.target] + (r.ok ? "" : ": " + r.error));
+                const lines = (res.results || []).map(r => (r.ok ? "Отправлено · " : "Не отправлено · ") + names[r.target] + (r.ok ? "" : ": " + r.error));
 
                 out.textContent = lines.join("\n");
 
@@ -5299,6 +5375,374 @@ function toggleDiscordMenu() {
 
     }
 
+
+    // ---------------- Сборки (Участник SkyNix и выше) ----------------
+
+    const BUILD_LOADERS = ["Forge", "NeoForge", "Fabric", "Quilt", "Vanilla"];
+    const BUILD_FRESH_MS = 7 * 24 * 60 * 60 * 1000;
+    const buildProgress = {};
+    const buildDone = {};
+
+    ipcRenderer.on("builds-progress", (event, p) => {
+        const handler = p && buildProgress[p.id];
+        if (handler) handler(p);
+    });
+
+    function canBuilds() {
+        return Boolean(!window.SKYNIX_MOBILE && discordSession && discordSession.status === "member");
+    }
+
+    function buildError(error) {
+        return String((error && error.message) || error || "Неизвестная ошибка")
+            .replace(/^Error invoking remote method '[^']+': (Error: )?/, "");
+    }
+
+    function buildSize(bytes) {
+        const mb = (Number(bytes) || 0) / 1048576;
+        if (mb >= 1024) return (mb / 1024).toFixed(2) + " ГБ";
+        return (mb >= 10 ? Math.round(mb) : mb.toFixed(1)) + " МБ";
+    }
+
+    function buildDate(iso) {
+        const date = new Date(iso);
+        if (isNaN(date)) return "—";
+        return date.toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
+    }
+
+    function buildFreshness(build) {
+        const now = Date.now();
+        const created = Date.parse(build.createdAt);
+        const updated = Date.parse(build.updatedAt);
+        if (updated - created > 1000 && now - updated < BUILD_FRESH_MS) return "upd";
+        if (now - created < BUILD_FRESH_MS) return "new";
+        return "";
+    }
+
+    async function openBuilds() {
+
+        if (!canBuilds()) return;
+
+        const body = openWindow("Сборки", true);
+
+        body.appendChild(gEl("p", "g-muted", "Готовые Minecraft-сборки SkyNix: моды, ресурспаки и шейдеры. Файл сохраняется в папку «Загрузки»."));
+
+        if (isArchonUser()) {
+            const bar = gEl("div", "bd-toolbar");
+            bar.appendChild(gButton("Добавить сборку", () => openBuildEditor(null), "primary"));
+            body.appendChild(bar);
+        }
+
+        const list = gEl("div", "bd-list");
+        body.appendChild(list);
+        list.appendChild(gEl("div", "g-muted", "Загружаю список…"));
+
+        let data;
+
+        try {
+            data = await ipcRenderer.invoke("builds-list");
+        } catch (error) {
+            if (!document.body.contains(list)) return;
+            list.textContent = "";
+            list.appendChild(gEl("div", "g-muted", "Не удалось загрузить сборки: " + buildError(error)));
+            return;
+        }
+
+        if (!document.body.contains(list)) return;
+
+        list.textContent = "";
+
+        const builds = (data && data.builds) || [];
+
+        if (!builds.length) {
+            list.appendChild(gEl("div", "g-muted", isArchonUser() ? "Сборок пока нет. Нажмите «Добавить сборку»." : "Сборок пока нет."));
+            return;
+        }
+
+        builds.forEach(build => list.appendChild(buildCard(build)));
+    }
+
+    function buildCard(build) {
+
+        const card = gEl("div", "bd-card");
+        const head = gEl("div", "bd-head");
+
+        head.appendChild(gEl("div", "bd-name", build.name));
+
+        const fresh = buildFreshness(build);
+        if (fresh) head.appendChild(gEl("span", "bd-tag " + fresh, fresh === "new" ? "Новое" : "Обновлено"));
+
+        card.appendChild(head);
+
+        const meta = gEl("div", "bd-meta");
+
+        [
+            ["Minecraft", build.mc],
+            ["Загрузчик", build.loader],
+            ["Версия", build.version],
+            ["Размер", buildSize(build.size)],
+            ["Дата", buildDate(build.updatedAt)]
+        ].forEach(([label, value]) => {
+            const item = gEl("span", "bd-meta-item");
+            item.appendChild(gEl("span", "bd-k", label));
+            item.appendChild(gEl("b", "", String(value)));
+            meta.appendChild(item);
+        });
+
+        card.appendChild(meta);
+
+        if (build.description) card.appendChild(gEl("p", "bd-desc", build.description));
+
+        const mods = Array.isArray(build.mods) ? build.mods : [];
+
+        if (mods.length) {
+            const details = gEl("details", "bd-mods");
+            details.appendChild(gEl("summary", "", "Моды · " + mods.length));
+            const chips = gEl("div", "bd-chips");
+            mods.forEach(mod => chips.appendChild(gEl("span", "bd-chip", mod)));
+            details.appendChild(chips);
+            card.appendChild(details);
+        }
+
+        const actions = gEl("div", "bd-actions");
+        const bar = gEl("div", "bd-progress");
+        const fill = document.createElement("i");
+        const status = gEl("div", "bd-status");
+
+        bar.appendChild(fill);
+
+        const download = gButton("Скачать", () => start(), "primary");
+        const cancel = gButton("Отмена", () => { ipcRenderer.invoke("builds-cancel", build.id).catch(() => {}); });
+        const open = gButton("Открыть папку", () => { ipcRenderer.invoke("builds-open-folder", buildDone[build.id].path).catch(() => {}); }, "primary");
+
+        cancel.style.display = "none";
+        open.style.display = "none";
+
+        function showDone(result) {
+            download.textContent = "Скачать ещё раз";
+            download.classList.remove("primary");
+            open.style.display = "";
+            status.className = "bd-status";
+            status.textContent = "Сохранено в «Загрузки»: " + result.name;
+        }
+
+        async function start() {
+
+            download.disabled = true;
+            cancel.style.display = "";
+            open.style.display = "none";
+            bar.style.display = "block";
+            fill.style.width = "0%";
+            status.className = "bd-status";
+            status.textContent = "Подключаюсь…";
+
+            buildProgress[build.id] = p => {
+                const pct = p.total ? Math.min(100, Math.round(p.received / p.total * 100)) : 0;
+                fill.style.width = pct + "%";
+                status.textContent = "Скачивание: " + buildSize(p.received) + " из " + buildSize(p.total) + " · " + pct + "%";
+            };
+
+            try {
+                const result = await ipcRenderer.invoke("builds-download", build.id);
+                buildDone[build.id] = result;
+                showDone(result);
+            } catch (error) {
+                status.className = "bd-status err";
+                status.textContent = buildError(error);
+            } finally {
+                delete buildProgress[build.id];
+                bar.style.display = "none";
+                cancel.style.display = "none";
+                download.disabled = false;
+            }
+        }
+
+        actions.appendChild(download);
+        actions.appendChild(open);
+        actions.appendChild(cancel);
+
+        if (isArchonUser()) {
+
+            actions.appendChild(gEl("span", "bd-spacer"));
+            actions.appendChild(gButton("Изменить", () => openBuildEditor(build)));
+
+            const remove = gButton("Удалить", async () => {
+
+                if (!remove.dataset.armed) {
+                    remove.dataset.armed = "1";
+                    remove.textContent = "Точно удалить?";
+                    setTimeout(() => { delete remove.dataset.armed; remove.textContent = "Удалить"; }, 4000);
+                    return;
+                }
+
+                remove.disabled = true;
+
+                try {
+                    await ipcRenderer.invoke("builds-delete", build.id);
+                    delete buildDone[build.id];
+                    card.remove();
+                } catch (error) {
+                    remove.disabled = false;
+                    status.className = "bd-status err";
+                    status.textContent = buildError(error);
+                }
+
+            }, "danger");
+
+            actions.appendChild(remove);
+        }
+
+        actions.appendChild(bar);
+        actions.appendChild(status);
+        card.appendChild(actions);
+
+        if (buildDone[build.id]) showDone(buildDone[build.id]);
+
+        return card;
+    }
+
+    function openBuildEditor(build) {
+
+        if (!isArchonUser()) return;
+
+        const body = openWindow(build ? "Изменить сборку" : "Новая сборка", true);
+        const form = gEl("div", "g-form");
+
+        const textInput = (value, max, placeholder) => {
+            const input = document.createElement("input");
+            input.type = "text";
+            input.maxLength = max;
+            input.value = value || "";
+            if (placeholder) input.placeholder = placeholder;
+            return input;
+        };
+
+        const name = textInput(build && build.name, 80, "Например: SkyNix Survival");
+        const mc = textInput(build && build.mc, 16, "1.20.1");
+        const version = textInput(build && build.version, 32, "1.0.0");
+        const loader = makeSelect(BUILD_LOADERS.map(item => [item, item]), build ? build.loader : "Fabric");
+
+        const desc = document.createElement("textarea");
+        desc.className = "g-textarea";
+        desc.maxLength = 600;
+        desc.value = build ? build.description : "";
+        desc.placeholder = "Коротко: что за сборка и для чего";
+
+        const mods = document.createElement("textarea");
+        mods.className = "g-textarea bd-mods-area";
+        mods.value = build && build.mods ? build.mods.join("\n") : "";
+        mods.placeholder = "По одному моду в строке";
+
+        const modsNote = gEl("div", "bd-note", "Если выбрать .zip, список возьмётся из папки mods внутри архива.");
+
+        let picked = null;
+
+        const fileInfo = gEl("div", "g-muted", build ? "Текущий файл останется без изменений." : "Файл не выбран.");
+
+        const pick = gButton(build ? "Заменить файл…" : "Выбрать .zip…", async () => {
+            try {
+                const file = await ipcRenderer.invoke("builds-pick-zip");
+                if (!file) return;
+                picked = file;
+                fileInfo.textContent = file.name + " · " + buildSize(file.size);
+                if (file.mods && file.mods.length) {
+                    mods.value = file.mods.join("\n");
+                    modsNote.textContent = "Список модов взят из архива (" + file.mods.length + "). Его можно поправить вручную.";
+                }
+            } catch (error) {
+                message.textContent = buildError(error);
+            }
+        });
+
+        const fileBox = gEl("div", "g-field");
+        fileBox.appendChild(gEl("span", "g-field-label", "Файл сборки"));
+        fileBox.appendChild(pick);
+        fileBox.appendChild(fileInfo);
+
+        const modsBox = field("Моды", mods);
+        modsBox.appendChild(modsNote);
+
+        form.appendChild(field("Название", name));
+        form.appendChild(field("Описание", desc));
+        form.appendChild(field("Версия Minecraft", mc));
+        form.appendChild(field("Загрузчик", loader));
+        form.appendChild(field("Версия сборки", version));
+        form.appendChild(fileBox);
+        form.appendChild(modsBox);
+
+        const message = gEl("div", "bd-form-msg");
+        const bar = gEl("div", "bd-progress");
+        const fill = document.createElement("i");
+        const state = gEl("div", "bd-status");
+
+        bar.appendChild(fill);
+
+        const actions = gEl("div", "bd-form-actions");
+
+        const save = gButton("Сохранить", async () => {
+
+            message.textContent = "";
+
+            if (!name.value.trim()) { message.textContent = "Укажите название."; return; }
+            if (!mc.value.trim()) { message.textContent = "Укажите версию Minecraft."; return; }
+            if (!version.value.trim()) { message.textContent = "Укажите версию сборки."; return; }
+            if (!build && !picked) { message.textContent = "Выберите .zip файл сборки."; return; }
+
+            save.disabled = true;
+            bar.style.display = "block";
+            fill.style.width = "0%";
+            state.textContent = "Готовлю…";
+
+            buildProgress.__save = p => {
+                if (p.phase === "hash") {
+                    state.textContent = "Считаю контрольную сумму…";
+                    return;
+                }
+                const pct = p.total ? Math.min(100, Math.round(p.received / p.total * 100)) : 0;
+                fill.style.width = pct + "%";
+                state.textContent = "Загрузка на сервер: " + buildSize(p.received) + " из " + buildSize(p.total) + " · " + pct + "%";
+            };
+
+            try {
+
+                await ipcRenderer.invoke("builds-save", {
+                    id: build ? build.id : null,
+                    useFile: Boolean(picked),
+                    meta: {
+                        name: name.value,
+                        description: desc.value,
+                        mc: mc.value,
+                        loader: loader.value,
+                        version: version.value,
+                        mods: mods.value.split("\n")
+                    }
+                });
+
+                delete buildProgress.__save;
+                openBuilds();
+
+            } catch (error) {
+                delete buildProgress.__save;
+                save.disabled = false;
+                bar.style.display = "none";
+                state.textContent = "";
+                message.textContent = buildError(error);
+            }
+
+        }, "primary");
+
+        actions.appendChild(save);
+        actions.appendChild(gButton("Отмена", () => openBuilds()));
+
+        body.appendChild(form);
+        body.appendChild(bar);
+        body.appendChild(state);
+        body.appendChild(message);
+        body.appendChild(actions);
+    }
+
+    window.openBuilds = openBuilds;
+    window.canBuilds = canBuilds;
+
     window.openShootsHub = openShootsHub;
     window.openShootForm = openShootForm;
     window.canShoot = canShoot;
@@ -5395,6 +5839,7 @@ const dashboardCards = { warnings: null, history: null };
 let lastRenderKey = "";
 
 const G_ICONS = {
+    box: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5"/><path d="M12 12v9"/>',
     home: '<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>',
     user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>',
     users: '<circle cx="9" cy="8" r="3.5"/><path d="M2 20c0-3.5 3-5.5 7-5.5s7 2 7 5.5"/><path d="M16 4.5a3.5 3.5 0 010 7"/><path d="M18 14.5c2.5.6 4 2.2 4 5"/>',
@@ -6033,6 +6478,10 @@ function renderInterface(force) {
         nav.push({ label: "Съёмки", icon: "film", key: "shoots", action: () => window.openShootsHub() });
     }
 
+    if (window.canBuilds && window.canBuilds()) {
+        nav.push({ label: "Сборки", icon: "box", key: "builds", action: () => window.openBuilds() });
+    }
+
     if (discordSession && (discordSession.status === "member" || discordSession.status === "recruit")) {
         nav.push({ label: "Уведомления", icon: "bell", key: "notif", action: () => window.openNotifications() });
     }
@@ -6175,22 +6624,10 @@ function renderInterface(force) {
 }
 
 
-// Форма заявки открывается в отдельном окне приложения
+// Сайт заявок открывается в браузере: вход через Google внутри приложения Google не пускает
 async function openApplication() {
 
-    try {
-
-        await ipcRenderer.invoke("open-application", APPLICATION_URL);
-
-    }
-
-    catch (error) {
-
-        console.error("Форма заявки:", error);
-
-        openExternal(APPLICATION_URL);
-
-    }
+    openExternal(APPLICATION_URL);
 
 }
 
@@ -7709,13 +8146,20 @@ loadDiscordSession();
 
 
 // ======================================================
-// CHECK ROLE EVERY 10 SECONDS
+// CHECK ROLE: раз в 5 минут и при возврате в окно (экономия лимита Cloudflare)
 // ======================================================
 
-setInterval(
-    refreshDiscordRole,
-    10000
-);
+let lastRoleCheck = 0;
+
+function refreshRoleThrottled() {
+    if (document.hidden) return;
+    if (Date.now() - lastRoleCheck < 60 * 1000) return;
+    lastRoleCheck = Date.now();
+    refreshDiscordRole();
+}
+
+setInterval(refreshRoleThrottled, 5 * 60 * 1000);
+window.addEventListener("focus", refreshRoleThrottled);
 
 </script>
 

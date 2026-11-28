@@ -1,6 +1,6 @@
 {
   "name": "skynix",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "Official SkyNix application",
   "main": "main.js",
   "author": "Senya Melnik",
@@ -11,7 +11,8 @@
   },
   "devDependencies": {
     "electron": "^38.2.0",
-    "electron-builder": "^26.0.12"
+    "electron-builder": "^26.0.12",
+    "@electron/fuses": "^1.8.0"
   },
   "dependencies": {
     "electron-log": "^5.4.4",
@@ -44,6 +45,7 @@
       "provider": "github",
       "owner": "SenyaMelnik",
       "repo": "SkyNix"
-    }
+    },
+    "afterPack": "scripts/fuses.js"
   }
 }

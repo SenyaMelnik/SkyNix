@@ -9,7 +9,9 @@ const {
     nativeImage,
     Notification,
     clipboard,
-    screen
+    screen,
+    safeStorage,
+    powerMonitor
 } = require("electron");
 
 const {
@@ -29,17 +31,17 @@ const {
 // ============================================================
 // SKY NIX
 // main.js
-// Version 2.2.1
+// Version 2.3.0
 // ============================================================
 
 // CONFIG
-const APP_VERSION = "2.2.1";
+const APP_VERSION = "2.3.0";
 const WORKER_URL = "https://discord.skynix.workers.dev";
 const TELEGRAM_WORKER_URL = "https://skynix-moderation.skynix.workers.dev";
 const DISCORD_LOGIN_URL = "https://discord.skynix.workers.dev/api/discord/login";
-const WIKI_URL = "https://wiki.skynix.workers.dev";
+const WIKI_URL = "https://wiki.skynix-team.ru";
 const YOUTUBE_URL = "https://www.youtube.com/@SenyaMelnik_Games";
-const APPLICATION_URL = "https://forms.gle/gtYFhD5UeHycSRAb8";
+const APPLICATION_URL = "https://skynix-team.ru";
 const APPLICATION_BOT_URL = "https://t.me/Applications_SkyNix_BOT";
 const MINECRAFT_IP = "26.87.154.25";
 const MINECRAFT_HOST = "play.skynix";
@@ -127,13 +129,35 @@ function getProtocolUrlFromArgs(argv) {
 // DISCORD CALLBACK
 // ============================================================
 
+// Время, в течение которого ждём возврат из браузера после нажатия «Войти».
+// Любая страница может вызвать skynix://..., поэтому чужие вызовы игнорируем.
+let discordLoginPendingUntil = 0;
+let discordLoginState = null;
+
 function handleDiscordCallback(callbackUrl) {
     if (typeof callbackUrl !== "string") return;
 
     if (!callbackUrl.startsWith("skynix://")) return;
 
+    if (callbackUrl.length > 16000) return;
+
+    if (Date.now() > discordLoginPendingUntil) {
+        log.warn("Discord callback отклонён: вход не запускался из приложения.");
+        return;
+    }
+
+    discordLoginPendingUntil = 0;
+
     try {
         const parsed = new URL(callbackUrl);
+
+        // Ответ принимаем только на вход, начатый в этом приложении (параметр state)
+        if (!discordLoginState || parsed.searchParams.get("state") !== discordLoginState) {
+            log.warn("Discord callback отклонён: не совпал state.");
+            return;
+        }
+
+        discordLoginState = null;
 
         const encodedSession =
             parsed.searchParams.get("session");
@@ -159,6 +183,10 @@ function handleDiscordCallback(callbackUrl) {
                 .from(encodedSession, "base64")
                 .toString("utf8")
         );
+
+        if (!session || typeof session !== "object" || Array.isArray(session)) {
+            throw new Error("Некорректные данные входа.");
+        }
 
         discordSession = session;
 
@@ -470,6 +498,28 @@ function showMainWindow() {
 // LOAD DISCORD SESSION
 // ============================================================
 
+
+// Файл сессии шифруется средствами Windows (DPAPI): другой пользователь ПК,
+// резервная копия или украденная папка данных его не прочитают.
+function encodeSessionFile(json) {
+    try {
+        if (safeStorage.isEncryptionAvailable()) {
+            return "enc1:" + safeStorage.encryptString(json).toString("base64");
+        }
+    }
+    catch { }
+
+    return json;
+}
+
+function decodeSessionFile(content) {
+    if (content.startsWith("enc1:")) {
+        return safeStorage.decryptString(Buffer.from(content.slice(5), "base64"));
+    }
+
+    return content;
+}
+
 function loadDiscordSession() {
     if (!DISCORD_SESSION_FILE) {
         return null;
@@ -494,9 +544,7 @@ function loadDiscordSession() {
             return null;
         }
 
-        return JSON.parse(
-            content
-        );
+        return JSON.parse(decodeSessionFile(content));
     }
     catch (error) {
         log.error(
@@ -520,11 +568,7 @@ function saveDiscordSession(session) {
     try {
         fs.writeFileSync(
             DISCORD_SESSION_FILE,
-            JSON.stringify(
-                session,
-                null,
-                2
-            ),
+            encodeSessionFile(JSON.stringify(session)),
             "utf8"
         );
     }
@@ -1198,7 +1242,8 @@ function createWindow() {
             webPreferences: {
                 nodeIntegration: true,
                 contextIsolation: false,
-                sandbox: false
+                sandbox: false,
+                devTools: !app.isPackaged
             },
 
             show: false
@@ -1551,11 +1596,7 @@ function minecraftSetup() {
                 );
 
             try {
-                fs.writeFileSync(
-                    tempScript,
-                    psScript,
-                    "utf8"
-                );
+                // скрипт передаётся напрямую, на диск не пишется
             }
             catch (error) {
                 reject(error);
@@ -1568,11 +1609,8 @@ function minecraftSetup() {
                 "-Verb RunAs " +
                 "-Wait " +
                 "-ArgumentList " +
-                "'-NoProfile','-ExecutionPolicy','Bypass','-File','" +
-                tempScript.replace(
-                    /'/g,
-                    "''"
-                ) +
+                "'-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','" +
+                Buffer.from(psScript, "utf16le").toString("base64") +
                 "'";
 
             const child =
@@ -1755,6 +1793,14 @@ ipcMain.handle(
             }
 
             const plan = await planMinecraft();
+
+            // IP попадает в команду PowerShell с правами администратора: только строгий IPv4
+            if (plan.ip) {
+                const parts = String(plan.ip).split(".");
+                const valid = parts.length === 4 && parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+
+                if (!valid) throw new Error("Получен некорректный IP-адрес сервера. Настройка остановлена.");
+            }
 
             clipboard.writeText(MINECRAFT_TUNNEL_HOST);
 
@@ -2048,8 +2094,12 @@ ipcMain.handle(
         discordLogoutRequested =
             false;
 
+        discordLoginPendingUntil = Date.now() + 10 * 60 * 1000;
+
+        discordLoginState = require("crypto").randomBytes(24).toString("base64url");
+
         await shell.openExternal(
-            DISCORD_LOGIN_URL
+            DISCORD_LOGIN_URL + "?state=" + discordLoginState
         );
 
         return true;
@@ -2629,28 +2679,71 @@ ipcMain.handle(
     }
 );
 
+// Лимит бесплатного Cloudflare: 100 000 запросов в сутки на весь аккаунт.
+// Поэтому опрос идёт одним циклом: раз в 3 минуты, пока окно в фокусе,
+// раз в 10 минут, пока приложение в трее, и не идёт, если ПК простаивает 20+ минут.
+let lastPollAt = 0;
+let lastSlowPoll = 0;
+let pollTimer = null;
+
+function pollDelay() {
+    const active =
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        mainWindow.isVisible() &&
+        !mainWindow.isMinimized() &&
+        mainWindow.isFocused();
+
+    return active ? 3 * 60 * 1000 : 10 * 60 * 1000;
+}
+
+async function pollEverything(force) {
+    if (!discordSession || discordLogoutRequested) return;
+
+    try {
+        if (!force && powerMonitor.getSystemIdleTime() > 20 * 60) return;
+    }
+    catch { }
+
+    lastPollAt = Date.now();
+
+    await pollModerationNotices();
+
+    // Новости и съёмки меняются редко: раз в 10 минут (окно открыто) или 20 минут (трей).
+    // При возврате в окно обновляем не чаще раза в 2 минуты.
+    const slowEvery = pollDelay() === 3 * 60 * 1000 ? 10 * 60 * 1000 : 20 * 60 * 1000;
+    const minGap = force ? 2 * 60 * 1000 : slowEvery;
+
+    if (Date.now() - lastSlowPoll >= minGap) {
+        lastSlowPoll = Date.now();
+        await pollNews();
+        await pollShoots();
+    }
+}
+
+function schedulePoll() {
+    clearTimeout(pollTimer);
+
+    pollTimer = setTimeout(async () => {
+        await pollEverything(false);
+        schedulePoll();
+    }, pollDelay());
+}
+
 function setupModerationNotices() {
     if (noticePollingStarted) return;
 
     noticePollingStarted = true;
 
-    setTimeout(
-        pollModerationNotices,
-        8000
-    );
+    setTimeout(() => pollEverything(true), 8000);
 
-    setInterval(
-        pollModerationNotices,
-        NOTICE_POLL_MS
-    );
+    schedulePoll();
 
-    setTimeout(pollNews, 15000);
-
-    setInterval(pollNews, NEWS_POLL_MS);
-
-    setTimeout(pollShoots, 20000);
-
-    setInterval(pollShoots, NEWS_POLL_MS);
+    // Открыли окно: обновляем сразу (не чаще раза в минуту)
+    app.on("browser-window-focus", () => {
+        if (Date.now() - lastPollAt > 60 * 1000) pollEverything(true);
+        schedulePoll();
+    });
 }
 
 // ============================================================
@@ -2892,6 +2985,7 @@ ipcMain.handle(
 let applicationWindow = null;
 
 const APPLICATION_HOSTS = [
+    "skynix-team.ru",
     "forms.gle",
     "docs.google.com",
     "accounts.google.com"
@@ -3831,6 +3925,463 @@ function tgPost(endpoint, payload) {
         body: JSON.stringify(payload || {})
     });
 }
+
+
+// ============================================================
+// СБОРКИ (Участник SkyNix и выше; управляет только Архонт)
+// Файлы лежат в Cloudflare R2, доступ проверяет skynix-builds Worker.
+// ============================================================
+
+const BUILDS_WORKER_URL = "https://skynix-builds.skynix.workers.dev";
+const BUILD_ID_RE = /^[a-z0-9-]{4,40}$/;
+const BUILD_LOADERS = ["Forge", "NeoForge", "Fabric", "Quilt", "Vanilla"];
+const bdCrypto = require("crypto");
+const bdHttps = require("https");
+const { Readable: bdReadable, Transform: bdTransform } = require("stream");
+const { pipeline: bdPipeline } = require("stream/promises");
+
+const buildDownloads = new Map();
+let pickedBuildFile = null;
+
+function buildsHeaders(extra) {
+    requireDiscordSession();
+
+    return {
+        "Authorization": `Bearer ${getEncodedDiscordSession()}`,
+        ...(extra || {})
+    };
+}
+
+function isBuildsArchon() {
+    return Boolean(
+        discordSession &&
+        discordSession.status === "member" &&
+        discordSession.role === "Архонт"
+    );
+}
+
+async function buildsJson(endpoint, options) {
+    const opts = options || {};
+
+    const response = await fetch(BUILDS_WORKER_URL + endpoint, {
+        method: opts.method || "GET",
+        headers: buildsHeaders(opts.headers),
+        body: opts.body,
+        signal: opts.signal || AbortSignal.timeout(30000)
+    });
+
+    let data = null;
+
+    try {
+        data = await response.json();
+    }
+    catch {
+        data = null;
+    }
+
+    if (!response.ok || !data || data.success === false) {
+        throw new Error((data && data.error) || `Ошибка сервера сборок (${response.status}).`);
+    }
+
+    return data;
+}
+
+function sendBuildsProgress(payload) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("builds-progress", payload);
+    }
+}
+
+function safeBuildFileName(text) {
+    const clean = String(text)
+        .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "")
+        .replace(/\s+/g, "-")
+        .replace(/\.+$/, "")
+        .slice(0, 80);
+
+    return clean || "build";
+}
+
+function uniqueBuildPath(dir, base) {
+    const ext = path.extname(base);
+    const stem = path.basename(base, ext);
+
+    let candidate = path.join(dir, base);
+    let n = 1;
+
+    while (fs.existsSync(candidate) || fs.existsSync(candidate + ".part")) {
+        candidate = path.join(dir, `${stem} (${n})${ext}`);
+        n += 1;
+    }
+
+    return candidate;
+}
+
+// Имена модов из папки mods внутри .zip (читаем только оглавление архива)
+function listZipMods(file) {
+    try {
+        const fd = fs.openSync(file, "r");
+
+        try {
+            const size = fs.fstatSync(fd).size;
+            const tailLength = Math.min(size, 65557);
+            const tail = Buffer.alloc(tailLength);
+
+            fs.readSync(fd, tail, 0, tailLength, size - tailLength);
+
+            let eocd = -1;
+
+            for (let i = tailLength - 22; i >= 0; i--) {
+                if (tail.readUInt32LE(i) === 0x06054b50) {
+                    eocd = i;
+                    break;
+                }
+            }
+
+            if (eocd < 0) return [];
+
+            const cdSize = tail.readUInt32LE(eocd + 12);
+            const cdOffset = tail.readUInt32LE(eocd + 16);
+
+            if (cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF || cdSize > 32 * 1024 * 1024) return [];
+
+            const cd = Buffer.alloc(cdSize);
+
+            fs.readSync(fd, cd, 0, cdSize, cdOffset);
+
+            const mods = [];
+            let pos = 0;
+
+            while (pos + 46 <= cdSize && cd.readUInt32LE(pos) === 0x02014b50) {
+                const nameLength = cd.readUInt16LE(pos + 28);
+                const extraLength = cd.readUInt16LE(pos + 30);
+                const commentLength = cd.readUInt16LE(pos + 32);
+                const name = cd.slice(pos + 46, pos + 46 + nameLength).toString("utf8");
+
+                pos += 46 + nameLength + extraLength + commentLength;
+
+                const match = name.replace(/\\/g, "/").match(/(?:^|\/)mods\/([^/]+)\.jar$/i);
+
+                if (match) mods.push(match[1]);
+            }
+
+            return Array.from(new Set(mods))
+                .sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }))
+                .slice(0, 400);
+        }
+        finally {
+            fs.closeSync(fd);
+        }
+    }
+    catch {
+        return [];
+    }
+}
+
+function sanitizeBuildMeta(raw) {
+    const meta = raw || {};
+    const text = (value, max) => String(value == null ? "" : value).trim().slice(0, max);
+
+    const clean = {
+        name: text(meta.name, 80),
+        description: text(meta.description, 600),
+        mc: text(meta.mc, 16),
+        loader: text(meta.loader, 16),
+        version: text(meta.version, 32),
+        mods: Array.isArray(meta.mods)
+            ? Array.from(new Set(meta.mods.map(item => text(item, 80)).filter(Boolean))).slice(0, 400)
+            : []
+    };
+
+    if (!clean.name) throw new Error("Укажите название.");
+    if (!/^[0-9A-Za-z.+\- ]{1,16}$/.test(clean.mc)) throw new Error("Укажите версию Minecraft, например 1.20.1.");
+    if (!BUILD_LOADERS.includes(clean.loader)) throw new Error("Неизвестный загрузчик.");
+    if (!clean.version) throw new Error("Укажите версию сборки.");
+
+    return clean;
+}
+
+function hashFile(file, onProgress) {
+    return new Promise((resolve, reject) => {
+        const hash = bdCrypto.createHash("sha256");
+        const stream = fs.createReadStream(file);
+
+        stream.on("data", chunk => hash.update(chunk));
+        stream.on("error", reject);
+        stream.on("end", () => resolve(hash.digest("hex")));
+    });
+}
+
+function putBuildFile(endpoint, headers, file, size, onProgress) {
+    return new Promise((resolve, reject) => {
+        const url = new URL(BUILDS_WORKER_URL + endpoint);
+
+        const request = bdHttps.request(
+            {
+                method: "PUT",
+                hostname: url.hostname,
+                path: url.pathname + url.search,
+                headers: { ...headers, "Content-Length": size }
+            },
+            response => {
+                let text = "";
+
+                response.setEncoding("utf8");
+                response.on("data", chunk => { text += chunk; });
+                response.on("end", () => {
+                    let data = null;
+
+                    try {
+                        data = JSON.parse(text);
+                    }
+                    catch {
+                        data = null;
+                    }
+
+                    resolve({ status: response.statusCode, data });
+                });
+            }
+        );
+
+        request.setTimeout(15 * 60 * 1000, () => request.destroy(new Error("Сервер слишком долго отвечает.")));
+        request.on("error", reject);
+
+        const stream = fs.createReadStream(file);
+        let sent = 0;
+        let last = 0;
+
+        stream.on("data", chunk => {
+            sent += chunk.length;
+
+            if (Date.now() - last > 120) {
+                last = Date.now();
+                onProgress(sent);
+            }
+        });
+
+        stream.on("error", error => {
+            request.destroy();
+            reject(error);
+        });
+
+        stream.pipe(request);
+    });
+}
+
+// ---- Общая защита окон ----
+app.on("web-contents-created", (event, contents) => {
+    contents.on("will-attach-webview", e => e.preventDefault());
+});
+
+app.whenReady().then(() => {
+    const allowed = new Set(["notifications", "clipboard-sanitized-write"]);
+    const ses = require("electron").session.defaultSession;
+
+    ses.setPermissionRequestHandler((contents, permission, callback) => callback(allowed.has(permission)));
+    ses.setPermissionCheckHandler((contents, permission) => allowed.has(permission));
+});
+
+ipcMain.handle("builds-list", async () => {
+    const data = await buildsJson("/api/builds/list");
+
+    return { builds: data.builds || [] };
+});
+
+ipcMain.handle("builds-download", async (event, id) => {
+    if (!BUILD_ID_RE.test(String(id))) throw new Error("Некорректная сборка.");
+    if (buildDownloads.has(id)) throw new Error("Эта сборка уже скачивается.");
+
+    const list = await buildsJson("/api/builds/list");
+    const info = (list.builds || []).find(item => item.id === id);
+
+    if (!info) throw new Error("Эта сборка больше недоступна.");
+
+    const controller = new AbortController();
+
+    buildDownloads.set(id, controller);
+
+    const dir = app.getPath("downloads");
+    const target = uniqueBuildPath(dir, safeBuildFileName(`${info.name}-${info.version}`) + ".zip");
+    const temp = target + ".part";
+
+    let received = 0;
+
+    try {
+        const response = await fetch(
+            `${BUILDS_WORKER_URL}/api/builds/download?id=${encodeURIComponent(id)}`,
+            { headers: buildsHeaders(), signal: controller.signal }
+        );
+
+        if (!response.ok || !response.body) {
+            let message = `Не удалось скачать (${response.status}).`;
+
+            try {
+                const data = await response.json();
+                if (data && data.error) message = data.error;
+            }
+            catch { }
+
+            throw new Error(message);
+        }
+
+        const total = Number(response.headers.get("content-length")) || info.size || 0;
+        const hash = bdCrypto.createHash("sha256");
+
+        let last = 0;
+
+        const counter = new bdTransform({
+            transform(chunk, encoding, callback) {
+                hash.update(chunk);
+                received += chunk.length;
+
+                if (Date.now() - last > 120) {
+                    last = Date.now();
+                    sendBuildsProgress({ id, received, total });
+                }
+
+                callback(null, chunk);
+            }
+        });
+
+        await bdPipeline(bdReadable.fromWeb(response.body), counter, fs.createWriteStream(temp));
+
+        sendBuildsProgress({ id, received, total: total || received });
+
+        if (info.sha256 && hash.digest("hex") !== info.sha256) {
+            throw new Error("Файл скачался с ошибкой: контрольная сумма не совпала. Попробуйте ещё раз.");
+        }
+
+        fs.renameSync(temp, target);
+    }
+    catch (error) {
+        try { fs.unlinkSync(temp); } catch { }
+
+        if (error && error.name === "AbortError") throw new Error("Скачивание отменено.");
+
+        throw error;
+    }
+    finally {
+        buildDownloads.delete(id);
+    }
+
+    try {
+        const notification = new Notification({
+            title: "Сборка скачана",
+            body: `${info.name} сохранена в «Загрузки». Нажмите, чтобы открыть папку.`
+        });
+
+        notification.on("click", () => shell.showItemInFolder(target));
+        notification.show();
+    }
+    catch { }
+
+    return { path: target, name: path.basename(target), size: received };
+});
+
+ipcMain.handle("builds-cancel", (event, id) => {
+    const controller = buildDownloads.get(id);
+
+    if (controller) controller.abort();
+
+    return true;
+});
+
+ipcMain.handle("builds-open-folder", (event, file) => {
+    const resolved = path.resolve(String(file || ""));
+    const downloads = path.resolve(app.getPath("downloads"));
+
+    if (!resolved.startsWith(downloads + path.sep) || !fs.existsSync(resolved)) {
+        throw new Error("Файл не найден. Возможно, его переместили или удалили.");
+    }
+
+    shell.showItemInFolder(resolved);
+
+    return true;
+});
+
+ipcMain.handle("builds-pick-zip", async () => {
+    if (!isBuildsArchon()) throw new Error("Доступно только Архонту.");
+
+    const result = await dialog.showOpenDialog(mainWindow, {
+        title: "Выберите .zip сборки",
+        properties: ["openFile"],
+        filters: [{ name: "ZIP", extensions: ["zip"] }]
+    });
+
+    if (result.canceled || !result.filePaths[0]) return null;
+
+    const file = result.filePaths[0];
+    const stat = fs.statSync(file);
+
+    if (stat.size > 100 * 1024 * 1024) {
+        throw new Error("Файл больше 100 МБ. Сервер пока принимает до 100 МБ.");
+    }
+
+    pickedBuildFile = { path: file, size: stat.size };
+
+    return { name: path.basename(file), size: stat.size, mods: listZipMods(file) };
+});
+
+ipcMain.handle("builds-save", async (event, payload) => {
+    if (!isBuildsArchon()) throw new Error("Доступно только Архонту.");
+
+    const data = payload || {};
+    const id = data.id ? String(data.id) : null;
+
+    if (id && !BUILD_ID_RE.test(id)) throw new Error("Некорректная сборка.");
+
+    const meta = sanitizeBuildMeta(data.meta);
+
+    // Только описание, без замены файла
+    if (!data.useFile) {
+        if (!id) throw new Error("Выберите .zip файл сборки.");
+
+        const result = await buildsJson("/api/builds/meta", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id, meta })
+        });
+
+        return result.build;
+    }
+
+    if (!pickedBuildFile || !fs.existsSync(pickedBuildFile.path)) {
+        throw new Error("Файл не выбран или был перемещён. Выберите его заново.");
+    }
+
+    const file = pickedBuildFile;
+
+    sendBuildsProgress({ id: "__save", phase: "hash" });
+
+    const sha256 = await hashFile(file.path);
+
+    const encoded = Buffer.from(JSON.stringify({ ...meta, sha256 }), "utf8").toString("base64");
+
+    const result = await putBuildFile(
+        "/api/builds/upload" + (id ? `?id=${encodeURIComponent(id)}` : ""),
+        buildsHeaders({ "Content-Type": "application/zip", "X-Build-Meta": encoded }),
+        file.path,
+        file.size,
+        sent => sendBuildsProgress({ id: "__save", phase: "upload", received: sent, total: file.size })
+    );
+
+    if (result.status !== 200 || !result.data || result.data.success === false) {
+        throw new Error((result.data && result.data.error) || `Сервер вернул ошибку (${result.status}).`);
+    }
+
+    pickedBuildFile = null;
+
+    return result.data.build;
+});
+
+ipcMain.handle("builds-delete", async (event, id) => {
+    if (!isBuildsArchon()) throw new Error("Доступно только Архонту.");
+    if (!BUILD_ID_RE.test(String(id))) throw new Error("Некорректная сборка.");
+
+    await buildsJson(`/api/builds?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+
+    return true;
+});
 
 ipcMain.handle("shoot-people", () => telegramProfileRequest("/api/profile/shoot-people", "GET"));
 ipcMain.handle("shoots-get", () => telegramProfileRequest("/api/profile/shoots", "GET"));
