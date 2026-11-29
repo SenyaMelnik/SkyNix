@@ -31,11 +31,11 @@ const {
 // ============================================================
 // SKY NIX
 // main.js
-// Version 2.3.0
+// Version 2.3.1
 // ============================================================
 
 // CONFIG
-const APP_VERSION = "2.3.0";
+const APP_VERSION = "2.3.1";
 const WORKER_URL = "https://discord.skynix.workers.dev";
 const TELEGRAM_WORKER_URL = "https://skynix-moderation.skynix.workers.dev";
 const DISCORD_LOGIN_URL = "https://discord.skynix.workers.dev/api/discord/login";
@@ -3929,12 +3929,14 @@ function tgPost(endpoint, payload) {
 
 // ============================================================
 // СБОРКИ (Участник SkyNix и выше; управляет только Архонт)
-// Файлы лежат в Cloudflare R2, доступ проверяет skynix-builds Worker.
+// Список хранится в Workers KV. Файлы лежат в Cloudflare R2 (загрузка частями, до 1 ГБ, по желанию) либо берутся по ссылке
+// с Google Диска, Яндекс Диска или MEGA. Доступ проверяет skynix-builds Worker.
 // ============================================================
 
-const BUILDS_WORKER_URL = "https://skynix-builds.skynix.workers.dev";
+const BUILDS_WORKER_URL = "https://builds.skynix.workers.dev";
 const BUILD_ID_RE = /^[a-z0-9-]{4,40}$/;
 const BUILD_LOADERS = ["Forge", "NeoForge", "Fabric", "Quilt", "Vanilla"];
+const MAX_BUILD_BYTES = 1024 * 1024 * 1024;
 const bdCrypto = require("crypto");
 const bdHttps = require("https");
 const { Readable: bdReadable, Transform: bdTransform } = require("stream");
@@ -3942,6 +3944,12 @@ const { pipeline: bdPipeline } = require("stream/promises");
 
 const buildDownloads = new Map();
 let pickedBuildFile = null;
+
+const PROVIDER_LABELS = {
+    gdrive: "Google Диск",
+    yandex: "Яндекс Диск",
+    mega: "MEGA"
+};
 
 function buildsHeaders(extra) {
     requireDiscordSession();
@@ -3960,15 +3968,37 @@ function isBuildsArchon() {
     );
 }
 
+// Понятный текст вместо технических ошибок сети
+function friendlyNetworkError(error) {
+    const code = (error && (error.code || (error.cause && error.cause.code))) || "";
+    const text = String((error && error.message) || "");
+
+    if (
+        ["ECONNRESET", "EPIPE", "ETIMEDOUT", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"].includes(code) ||
+        /fetch failed|socket hang up|ECONNRESET/i.test(text)
+    ) {
+        return new Error("Соединение прервалось. Проверьте интернет и попробуйте ещё раз.");
+    }
+
+    return error;
+}
+
 async function buildsJson(endpoint, options) {
     const opts = options || {};
 
-    const response = await fetch(BUILDS_WORKER_URL + endpoint, {
-        method: opts.method || "GET",
-        headers: buildsHeaders(opts.headers),
-        body: opts.body,
-        signal: opts.signal || AbortSignal.timeout(30000)
-    });
+    let response;
+
+    try {
+        response = await fetch(BUILDS_WORKER_URL + endpoint, {
+            method: opts.method || "GET",
+            headers: buildsHeaders(opts.headers),
+            body: opts.body,
+            signal: opts.signal || AbortSignal.timeout(30000)
+        });
+    }
+    catch (error) {
+        throw friendlyNetworkError(error);
+    }
 
     let data = null;
 
@@ -4101,7 +4131,7 @@ function sanitizeBuildMeta(raw) {
     return clean;
 }
 
-function hashFile(file, onProgress) {
+function hashFile(file) {
     return new Promise((resolve, reject) => {
         const hash = bdCrypto.createHash("sha256");
         const stream = fs.createReadStream(file);
@@ -4112,22 +4142,76 @@ function hashFile(file, onProgress) {
     });
 }
 
-function putBuildFile(endpoint, headers, file, size, onProgress) {
+function looksLikeZip(file) {
+    try {
+        const fd = fs.openSync(file, "r");
+
+        try {
+            const head = Buffer.alloc(4);
+
+            fs.readSync(fd, head, 0, 4, 0);
+
+            return head[0] === 0x50 && head[1] === 0x4b && (head[2] === 3 || head[2] === 5) && (head[3] === 4 || head[3] === 6);
+        }
+        finally {
+            fs.closeSync(fd);
+        }
+    }
+    catch {
+        return false;
+    }
+}
+
+/* ---------------- загрузка файла на сервер частями ---------------- */
+
+function readBuildChunk(fd, offset, length) {
+    const buffer = Buffer.allocUnsafe(length);
+    let filled = 0;
+
+    while (filled < length) {
+        const read = fs.readSync(fd, buffer, filled, length - filled, offset + filled);
+
+        if (read <= 0) throw new Error("Файл изменился во время загрузки. Выберите его заново.");
+
+        filled += read;
+    }
+
+    return buffer;
+}
+
+function putBuildPart(endpoint, buffer, onBytes) {
     return new Promise((resolve, reject) => {
         const url = new URL(BUILDS_WORKER_URL + endpoint);
+
+        let status = 0;
+        let settled = false;
+
+        const finish = (fn, value) => {
+            if (!settled) {
+                settled = true;
+                fn(value);
+            }
+        };
 
         const request = bdHttps.request(
             {
                 method: "PUT",
                 hostname: url.hostname,
+                port: url.port || undefined,
                 path: url.pathname + url.search,
-                headers: { ...headers, "Content-Length": size }
+                headers: buildsHeaders({
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": buffer.length
+                })
             },
             response => {
+                status = response.statusCode;
+
                 let text = "";
 
                 response.setEncoding("utf8");
                 response.on("data", chunk => { text += chunk; });
+                response.on("error", error => finish(reject, error));
                 response.on("end", () => {
                     let data = null;
 
@@ -4138,35 +4222,379 @@ function putBuildFile(endpoint, headers, file, size, onProgress) {
                         data = null;
                     }
 
-                    resolve({ status: response.statusCode, data });
+                    finish(resolve, { status, data });
                 });
             }
         );
 
-        request.setTimeout(15 * 60 * 1000, () => request.destroy(new Error("Сервер слишком долго отвечает.")));
-        request.on("error", reject);
+        request.setTimeout(5 * 60 * 1000, () => {
+            request.destroy(Object.assign(new Error("Сервер слишком долго отвечает."), { code: "ETIMEDOUT" }));
+        });
 
-        const stream = fs.createReadStream(file);
-        let sent = 0;
-        let last = 0;
+        // Если сервер уже ответил (например, отказал) и закрыл соединение, покажем его ответ
+        request.on("error", error => {
+            if (status) finish(resolve, { status, data: null });
+            else finish(reject, error);
+        });
 
-        stream.on("data", chunk => {
-            sent += chunk.length;
+        const SLICE = 1024 * 1024;
+        let position = 0;
 
-            if (Date.now() - last > 120) {
-                last = Date.now();
-                onProgress(sent);
+        const writeMore = () => {
+            while (position < buffer.length) {
+                const end = Math.min(position + SLICE, buffer.length);
+                const ok = request.write(buffer.subarray(position, end));
+
+                onBytes(end - position);
+                position = end;
+
+                if (!ok) {
+                    request.once("drain", writeMore);
+                    return;
+                }
             }
-        });
 
-        stream.on("error", error => {
-            request.destroy();
-            reject(error);
-        });
+            request.end();
+        };
 
-        stream.pipe(request);
+        writeMore();
     });
 }
+
+async function uploadBuildFile(file, existingId, sha256, meta) {
+    const start = await buildsJson("/api/builds/upload-start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: existingId || undefined, size: file.size })
+    });
+
+    const partSize = Number(start.partSize) || 32 * 1024 * 1024;
+    const total = Math.max(1, Math.ceil(file.size / partSize));
+    const parts = [];
+
+    let uploaded = 0;
+    let lastReport = 0;
+
+    const report = (bytes, force) => {
+        if (force || Date.now() - lastReport > 120) {
+            lastReport = Date.now();
+            sendBuildsProgress({ id: "__save", phase: "upload", received: bytes, total: file.size });
+        }
+    };
+
+    const abort = async () => {
+        try {
+            await buildsJson("/api/builds/upload-abort", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: start.id, uploadId: start.uploadId })
+            });
+        }
+        catch { }
+    };
+
+    const fd = fs.openSync(file.path, "r");
+
+    try {
+        for (let number = 1; number <= total; number++) {
+            const offset = (number - 1) * partSize;
+            const length = Math.min(partSize, file.size - offset);
+            const buffer = readBuildChunk(fd, offset, length);
+
+            let attempt = 0;
+            let result = null;
+
+            while (true) {
+                attempt += 1;
+
+                let sent = 0;
+
+                try {
+                    result = await putBuildPart(
+                        `/api/builds/upload-part?id=${encodeURIComponent(start.id)}&uploadId=${encodeURIComponent(start.uploadId)}&part=${number}`,
+                        buffer,
+                        bytes => {
+                            sent += bytes;
+                            report(uploaded + sent, false);
+                        }
+                    );
+
+                    if (result.status < 500 || attempt >= 3) break;
+                }
+                catch (error) {
+                    if (attempt >= 3) throw friendlyNetworkError(error);
+                }
+
+                await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
+            }
+
+            if (result.status !== 200 || !result.data || result.data.success === false) {
+                throw new Error((result.data && result.data.error) || `Сервер вернул ошибку (${result.status}).`);
+            }
+
+            parts.push({ partNumber: result.data.partNumber, etag: result.data.etag });
+
+            uploaded += length;
+            report(uploaded, true);
+        }
+
+        const finished = await buildsJson("/api/builds/upload-finish", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: start.id, uploadId: start.uploadId, parts, meta, sha256 }),
+            signal: AbortSignal.timeout(120000)
+        });
+
+        return finished.build;
+    }
+    catch (error) {
+        await abort();
+        throw error;
+    }
+    finally {
+        fs.closeSync(fd);
+    }
+}
+
+/* ---------------- ссылки: Google Диск, Яндекс Диск, MEGA ---------------- */
+
+// Из обычной ссылки «Поделиться» делаем прямую загрузку: страница диска не открывается
+function parseBuildLink(raw) {
+    let url;
+
+    try {
+        url = new URL(String(raw || "").trim());
+    }
+    catch {
+        throw new Error("Некорректная ссылка.");
+    }
+
+    if (url.protocol !== "https:") throw new Error("Ссылка должна начинаться с https://");
+
+    const host = url.hostname.toLowerCase();
+
+    if (/^(drive|docs)\.google\.com$|^drive\.usercontent\.google\.com$/.test(host)) {
+        if (/\/folders\//.test(url.pathname)) {
+            throw new Error("Это ссылка на папку Google Диска. Нужна ссылка на один файл (.zip).");
+        }
+
+        const match = url.pathname.match(/\/file\/d\/([A-Za-z0-9_-]{10,})/);
+        const id = (match && match[1]) || url.searchParams.get("id") || "";
+
+        if (!/^[A-Za-z0-9_-]{10,}$/.test(id)) {
+            throw new Error("Не нашёл ID файла в ссылке Google Диска. Скопируйте ссылку через «Поделиться».");
+        }
+
+        return {
+            provider: "gdrive",
+            label: PROVIDER_LABELS.gdrive,
+            id,
+            url: `https://drive.google.com/file/d/${id}/view`
+        };
+    }
+
+    if (/^(disk\.yandex\.(ru|com|kz|by|ua|uz)|yadi\.sk)$/.test(host)) {
+        if (!/^\/(d|i)\//.test(url.pathname)) {
+            throw new Error("Ссылка Яндекс Диска должна быть вида disk.yandex.ru/d/… (кнопка «Поделиться»).");
+        }
+
+        return {
+            provider: "yandex",
+            label: PROVIDER_LABELS.yandex,
+            url: url.origin + url.pathname
+        };
+    }
+
+    if (/^(www\.)?(mega\.nz|mega\.io|mega\.co\.nz)$/.test(host)) {
+        if (/^\/(folder|#F)/.test(url.pathname + url.hash)) {
+            throw new Error("Это ссылка на папку MEGA. Нужна ссылка на один файл (.zip).");
+        }
+
+        if (!url.hash || url.hash.length < 8) {
+            throw new Error("В ссылке MEGA нет ключа (часть после #). Получите ссылку вместе с ключом.");
+        }
+
+        return {
+            provider: "mega",
+            label: PROVIDER_LABELS.mega,
+            url: url.toString()
+        };
+    }
+
+    throw new Error("Поддерживаются ссылки Google Диска, Яндекс Диска и MEGA.");
+}
+
+function hostAllowed(urlText, suffixes) {
+    try {
+        const url = new URL(urlText);
+
+        return url.protocol === "https:" &&
+            suffixes.some(suffix => url.hostname === suffix || url.hostname.endsWith("." + suffix));
+    }
+    catch {
+        return false;
+    }
+}
+
+function fileNameFromDisposition(value) {
+    const text = String(value || "");
+    const star = text.match(/filename\*=UTF-8''([^;]+)/i);
+
+    if (star) {
+        try {
+            return decodeURIComponent(star[1]);
+        }
+        catch { }
+    }
+
+    const plain = text.match(/filename="?([^";]+)"?/i);
+
+    return plain ? plain[1] : "";
+}
+
+function linkSourceFromResponse(response) {
+    const stream = bdReadable.fromWeb(response.body);
+
+    return {
+        stream,
+        size: Number(response.headers.get("content-length")) || 0,
+        name: fileNameFromDisposition(response.headers.get("content-disposition")),
+        close: () => stream.destroy()
+    };
+}
+
+async function openGoogleDrive(info, signal) {
+    const allowed = ["google.com", "googleusercontent.com"];
+
+    let url = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(info.id)}&export=download&confirm=t`;
+
+    for (let step = 0; step < 3; step++) {
+        const response = await fetch(url, {
+            signal,
+            redirect: "follow",
+            headers: { "User-Agent": "Mozilla/5.0 SkyNix" }
+        });
+
+        if (!hostAllowed(response.url || url, allowed)) {
+            throw new Error("Google Диск перенаправил на неизвестный адрес. Загрузка остановлена.");
+        }
+
+        if (response.status === 404) throw new Error("Файл не найден на Google Диске.");
+
+        if (response.status === 401 || response.status === 403) {
+            throw new Error("Нет доступа к файлу на Google Диске. Откройте доступ «Все, у кого есть ссылка».");
+        }
+
+        if (!response.ok) throw new Error(`Google Диск ответил ошибкой ${response.status}.`);
+
+        const type = String(response.headers.get("content-type") || "").toLowerCase();
+
+        if (!type.includes("text/html")) return linkSourceFromResponse(response);
+
+        // Для больших файлов Google показывает страницу подтверждения: отправляем её форму сами
+        const html = await response.text();
+
+        if (/quota exceeded|too many users|exceeded the maximum/i.test(html)) {
+            throw new Error("Google ограничил скачивание этого файла: слишком много загрузок за сутки. Попробуйте позже.");
+        }
+
+        const form = html.match(/<form[^>]*action="([^"]+)"/i);
+
+        if (!form) {
+            throw new Error("Google Диск не отдал файл. Проверьте, что доступ открыт «Всем, у кого есть ссылка».");
+        }
+
+        const params = new URLSearchParams();
+
+        for (const tag of html.matchAll(/<input[^>]*>/gi)) {
+            const text = tag[0];
+
+            if (!/type=["']hidden["']/i.test(text)) continue;
+
+            const name = (text.match(/name=["']([^"']+)["']/i) || [])[1];
+            const value = (text.match(/value=["']([^"']*)["']/i) || [])[1];
+
+            if (name) params.set(name, value === undefined ? "" : value);
+        }
+
+        const action = new URL(form[1].replace(/&amp;/g, "&"), response.url || url).toString();
+
+        url = action + (action.includes("?") ? "&" : "?") + params.toString();
+
+        if (!hostAllowed(url, allowed)) {
+            throw new Error("Google Диск перенаправил на неизвестный адрес. Загрузка остановлена.");
+        }
+    }
+
+    throw new Error("Не удалось получить файл с Google Диска.");
+}
+
+async function openYandexDisk(info, signal) {
+    const allowed = ["yandex.ru", "yandex.net", "yandex.com", "yandex.kz", "yandex.by", "yadi.sk"];
+
+    const api = "https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key=" + encodeURIComponent(info.url);
+
+    const meta = await fetch(api, { signal, headers: { "User-Agent": "SkyNix" } });
+
+    if (meta.status === 404) throw new Error("Файл не найден на Яндекс Диске или ссылка закрыта.");
+    if (meta.status === 429) throw new Error("Яндекс Диск временно ограничил скачивание. Попробуйте позже.");
+    if (!meta.ok) throw new Error(`Яндекс Диск ответил ошибкой ${meta.status}.`);
+
+    const data = await meta.json().catch(() => null);
+    const href = data && data.href;
+
+    if (!href || !hostAllowed(href, allowed)) throw new Error("Яндекс Диск не вернул ссылку на скачивание.");
+
+    const response = await fetch(href, { signal, redirect: "follow", headers: { "User-Agent": "SkyNix" } });
+
+    if (!hostAllowed(response.url || href, allowed)) {
+        throw new Error("Яндекс Диск перенаправил на неизвестный адрес. Загрузка остановлена.");
+    }
+
+    if (!response.ok) throw new Error(`Яндекс Диск ответил ошибкой ${response.status}.`);
+
+    return linkSourceFromResponse(response);
+}
+
+async function openMega(info, probeOnly) {
+    let MegaFile;
+
+    try {
+        ({ File: MegaFile } = require("megajs"));
+    }
+    catch {
+        throw new Error("Для ссылок MEGA нужен пакет megajs. Выполните в папке приложения: npm install megajs, затем соберите приложение заново.");
+    }
+
+    const file = MegaFile.fromURL(info.url);
+
+    await Promise.race([
+        file.loadAttributes(),
+        new Promise((resolve, reject) => setTimeout(() => reject(new Error("MEGA не ответил. Проверьте ссылку.")), 60000))
+    ]);
+
+    if (file.directory) throw new Error("Это ссылка на папку MEGA. Нужна ссылка на один .zip файл.");
+
+    const size = Number(file.size) || 0;
+    const name = file.name || "";
+
+    if (probeOnly) {
+        return { stream: null, size, name, close() { } };
+    }
+
+    const stream = file.download();
+
+    return { stream, size, name, close: () => stream.destroy() };
+}
+
+async function openLinkStream(info, signal, probeOnly) {
+    if (info.provider === "gdrive") return openGoogleDrive(info, signal);
+    if (info.provider === "yandex") return openYandexDisk(info, signal);
+
+    return openMega(info, probeOnly);
+}
+
+/* ---------------- обработчики ---------------- */
 
 // ---- Общая защита окон ----
 app.on("web-contents-created", (event, contents) => {
@@ -4184,7 +4612,7 @@ app.whenReady().then(() => {
 ipcMain.handle("builds-list", async () => {
     const data = await buildsJson("/api/builds/list");
 
-    return { builds: data.builds || [] };
+    return { builds: data.builds || [], canUpload: data.canUpload !== false };
 });
 
 ipcMain.handle("builds-download", async (event, id) => {
@@ -4207,24 +4635,45 @@ ipcMain.handle("builds-download", async (event, id) => {
     let received = 0;
 
     try {
-        const response = await fetch(
-            `${BUILDS_WORKER_URL}/api/builds/download?id=${encodeURIComponent(id)}`,
-            { headers: buildsHeaders(), signal: controller.signal }
-        );
+        let source;
 
-        if (!response.ok || !response.body) {
-            let message = `Не удалось скачать (${response.status}).`;
+        if (info.source === "link") {
+            const linkData = await buildsJson(`/api/builds/link?id=${encodeURIComponent(id)}`);
 
-            try {
-                const data = await response.json();
-                if (data && data.error) message = data.error;
+            source = await openLinkStream(parseBuildLink(linkData.url), controller.signal, false);
+        }
+        else {
+            const response = await fetch(
+                `${BUILDS_WORKER_URL}/api/builds/download?id=${encodeURIComponent(id)}`,
+                { headers: buildsHeaders(), signal: controller.signal }
+            );
+
+            if (!response.ok || !response.body) {
+                let message = `Не удалось скачать (${response.status}).`;
+
+                try {
+                    const data = await response.json();
+                    if (data && data.error) message = data.error;
+                }
+                catch { }
+
+                throw new Error(message);
             }
-            catch { }
 
-            throw new Error(message);
+            const stream = bdReadable.fromWeb(response.body);
+
+            source = {
+                stream,
+                size: Number(response.headers.get("content-length")) || 0,
+                close: () => stream.destroy()
+            };
         }
 
-        const total = Number(response.headers.get("content-length")) || info.size || 0;
+        const onAbort = () => source.close();
+
+        controller.signal.addEventListener("abort", onAbort);
+
+        const total = source.size || info.size || 0;
         const hash = bdCrypto.createHash("sha256");
 
         let last = 0;
@@ -4243,9 +4692,18 @@ ipcMain.handle("builds-download", async (event, id) => {
             }
         });
 
-        await bdPipeline(bdReadable.fromWeb(response.body), counter, fs.createWriteStream(temp));
+        try {
+            await bdPipeline(source.stream, counter, fs.createWriteStream(temp));
+        }
+        finally {
+            controller.signal.removeEventListener("abort", onAbort);
+        }
 
         sendBuildsProgress({ id, received, total: total || received });
+
+        if (!looksLikeZip(temp)) {
+            throw new Error("Скачался не архив. Проверьте ссылку: доступ к файлу должен быть открыт, а файл должен быть .zip.");
+        }
 
         if (info.sha256 && hash.digest("hex") !== info.sha256) {
             throw new Error("Файл скачался с ошибкой: контрольная сумма не совпала. Попробуйте ещё раз.");
@@ -4256,9 +4714,11 @@ ipcMain.handle("builds-download", async (event, id) => {
     catch (error) {
         try { fs.unlinkSync(temp); } catch { }
 
-        if (error && error.name === "AbortError") throw new Error("Скачивание отменено.");
+        if (controller.signal.aborted || (error && error.name === "AbortError")) {
+            throw new Error("Скачивание отменено.");
+        }
 
-        throw error;
+        throw friendlyNetworkError(error);
     }
     finally {
         buildDownloads.delete(id);
@@ -4313,13 +4773,27 @@ ipcMain.handle("builds-pick-zip", async () => {
     const file = result.filePaths[0];
     const stat = fs.statSync(file);
 
-    if (stat.size > 100 * 1024 * 1024) {
-        throw new Error("Файл больше 100 МБ. Сервер пока принимает до 100 МБ.");
+    if (stat.size > MAX_BUILD_BYTES) {
+        throw new Error("Файл больше 1 ГБ. Для больших сборок используйте ссылку на диск.");
     }
 
     pickedBuildFile = { path: file, size: stat.size };
 
     return { name: path.basename(file), size: stat.size, mods: listZipMods(file) };
+});
+
+// Проверка ссылки до сохранения: определяем сервис и размер
+ipcMain.handle("builds-resolve-link", async (event, link) => {
+    if (!isBuildsArchon()) throw new Error("Доступно только Архонту.");
+
+    const info = parseBuildLink(link);
+    const probe = await openLinkStream(info, AbortSignal.timeout(90000), true);
+
+    const result = { provider: info.provider, label: info.label, size: probe.size || 0, name: probe.name || "" };
+
+    probe.close();
+
+    return result;
 });
 
 ipcMain.handle("builds-save", async (event, payload) => {
@@ -4331,6 +4805,25 @@ ipcMain.handle("builds-save", async (event, payload) => {
     if (id && !BUILD_ID_RE.test(id)) throw new Error("Некорректная сборка.");
 
     const meta = sanitizeBuildMeta(data.meta);
+
+    // Сборка по ссылке
+    if (data.mode === "link") {
+        const info = parseBuildLink(data.link);
+        const probe = await openLinkStream(info, AbortSignal.timeout(90000), true);
+        const size = probe.size || 0;
+
+        probe.close();
+
+        const result = await buildsJson("/api/builds/link", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id, meta, link: { url: info.url }, size })
+        });
+
+        pickedBuildFile = null;
+
+        return result.build;
+    }
 
     // Только описание, без замены файла
     if (!data.useFile) {
@@ -4355,23 +4848,11 @@ ipcMain.handle("builds-save", async (event, payload) => {
 
     const sha256 = await hashFile(file.path);
 
-    const encoded = Buffer.from(JSON.stringify({ ...meta, sha256 }), "utf8").toString("base64");
-
-    const result = await putBuildFile(
-        "/api/builds/upload" + (id ? `?id=${encodeURIComponent(id)}` : ""),
-        buildsHeaders({ "Content-Type": "application/zip", "X-Build-Meta": encoded }),
-        file.path,
-        file.size,
-        sent => sendBuildsProgress({ id: "__save", phase: "upload", received: sent, total: file.size })
-    );
-
-    if (result.status !== 200 || !result.data || result.data.success === false) {
-        throw new Error((result.data && result.data.error) || `Сервер вернул ошибку (${result.status}).`);
-    }
+    const build = await uploadBuildFile(file, id, sha256, meta);
 
     pickedBuildFile = null;
 
-    return result.data.build;
+    return build;
 });
 
 ipcMain.handle("builds-delete", async (event, id) => {
