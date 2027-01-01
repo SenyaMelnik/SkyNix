@@ -38,7 +38,12 @@
 
     }
 
+    const pendingAuth=new Map();
     function emit(channel, payload) {
+        if((channel==="google-return"||channel==="discord-session")&&!handlers[channel]?.length){
+            pendingAuth.set(channel,payload);
+            return;
+        }
 
         for (const listener of (handlers[channel] || [])) {
 
@@ -210,8 +215,19 @@
         try {
 
             if (!url || !/^skynix:/i.test(url)) return;
+            const incoming=new URL(url);
+            if(incoming.username||incoming.password||incoming.port||!["","/"].includes(incoming.pathname))return;
+            if(incoming.hostname.toLowerCase()==="google"){
+                emit("google-return",url);
+                plugins().Browser?.close?.().catch(()=>{});
+                return;
+            }
 
+            if(incoming.hostname.toLowerCase()!=="login")return;
             if (logoutRequested) return;
+            const pending=JSON.parse(localStorage.getItem("sky_login")||"null");
+            if(!pending?.state || Date.now()-pending.at>600000 || new URL(url).searchParams.get("state")!==pending.state) return;
+            localStorage.removeItem("sky_login");
 
             const session =
                 new URL(url).searchParams.get("session");
@@ -490,7 +506,8 @@
 
     }
 
-    async function showLocalNotification(view) {
+    async function showLocalNotification(view,category="shoots") {
+        if(SkyPush.categories()[category]===false || (SkyPush.enabled() && category==="moderation")) return;
 
         try {
 
@@ -562,7 +579,7 @@
                             ? "Новости · группа Telegram" + (item.group ? " (" + item.group + ")" : "")
                             : "Новости · группа Discord",
                         body: String(item.text || "").slice(0, 220)
-                    });
+                    },"news");
 
                 }
 
@@ -692,7 +709,7 @@
 
                     shownNoticeIds.add(id);
 
-                    showLocalNotification(view);
+                    showLocalNotification(view,"moderation");
 
                 }
 
@@ -850,13 +867,106 @@
 
     // ---------------- каналы (как в main.js) ----------------
 
+    // The FCM token is registered only after an explicit opt-in on this device.
+    const SkyPush = window.SkyPush = (() => {
+        let registration, timer, initialized, pendingOpen=false;
+        const key="sky_push_device";
+        const read=()=>{try{return JSON.parse(localStorage.getItem(key)||"null")}catch{return null}};
+        const enabled=()=>!!read()?.token && read().user===getSession()?.userId;
+        const categories=()=>JSON.parse(localStorage.getItem("skynix_prefs")||"{}").notify || {moderation:true,news:true,builds:true,shoots:true};
+        const send=(op,token,notify)=>discordRequest("/api/discord/push-"+op,{method:"POST",body:JSON.stringify({token,notify}),signal:AbortSignal.timeout(12000)});
+        const save=async token=>{
+            const user=getSession()?.userId;
+            if(!user || logoutRequested) throw Error("Сначала войдите через Discord.");
+            const notify=categories();
+            const old=read();
+            if(old?.user===user && old.token===token && JSON.stringify(old.notify)===JSON.stringify(notify) && Date.now()-old.at<604800000) return;
+            await send("register",token,notify);
+            if(logoutRequested || user!==getSession()?.userId) return;
+            localStorage.setItem(key,JSON.stringify({token,user,notify,at:Date.now()}));
+            if(old?.user===user && old.token!==token) await send("unregister",old.token).catch(()=>{});
+        };
+        const open=()=>{
+            if(!getSession() || document.querySelector(".v-lock") || !window.openNotifications) {pendingOpen=true;return;}
+            pendingOpen=false;
+            window.openNotifications();
+        };
+        const start=async()=>{
+            if(!window.skyFirebase || initialized) return;
+            const p=plugins().PushNotifications;
+            if(!p) return;
+            initialized=true;
+            await p.addListener("registration",({value})=>{
+                const job=registration;
+                registration=null;
+                if(job) job.resolve(value);
+                else if(enabled()) save(value).catch(()=>{});
+            });
+            await p.addListener("registrationError",()=>registration?.reject(Error("Ошибка регистрации Firebase.")));
+            await p.addListener("pushNotificationActionPerformed",open);
+            await p.addListener("pushNotificationReceived",n=>{
+                if(enabled() && categories()[n.data?.category]!==false) window.skyPushToast?.(n.body || "SkyNix");
+            });
+            new MutationObserver(()=>{if(pendingOpen && !document.querySelector(".v-lock") && getSession() && window.openNotifications) open()}).observe(document.body,{childList:true});
+            if(enabled() && (await p.checkPermissions()).receive==="granted") await p.register();
+        };
+        const set=async on=>{
+            clearTimeout(timer);
+            const p=plugins().PushNotifications;
+            if(!on) {
+                if(enabled()) await send("unregister",read().token);
+                localStorage.removeItem(key);
+                if(window.skyFirebase && p) await p.unregister().catch(()=>{});
+                return;
+            }
+            if(!getSession()) throw Error("Сначала войдите через Discord.");
+            if(!window.skyFirebase || !p) throw Error("Firebase недоступен.");
+            await start();
+            if((await p.requestPermissions()).receive!=="granted") throw Error("Разрешите уведомления в настройках Android.");
+            let timeout;
+            try {
+                const token=await new Promise((resolve,reject)=>{
+                    registration={resolve,reject};
+                    timeout=setTimeout(()=>reject(Error("Нет ответа Firebase.")),15000);
+                    p.register().catch(reject);
+                });
+                await save(token);
+            } finally {clearTimeout(timeout);registration=null;}
+        };
+        const refresh=()=>{
+            clearTimeout(timer);
+            if(enabled()) timer=setTimeout(()=>{if(enabled()) save(read().token).catch(e=>window.skyPushToast?.(e.message));},1600);
+        };
+        return {enabled,set,start,refresh,categories,open};
+    })();
+
+
+async function skyTexture(source,name){
+    if(source==="tl")return "https://auth.tlauncher.org/skin/fileservice/skins/skin_"+name+".png";
+    if(source!=="official")return "https://skinsystem.ely.by/skins/"+name+".png";
+    const load=async url=>{
+        const http=typeof window!=="undefined"&&window.Capacitor?.Plugins?.CapacitorHttp;
+        if(http)return (await http.get({url,responseType:"json",connectTimeout:8000,readTimeout:8000})).data;
+        const r=await fetch(url,{signal:AbortSignal.timeout(8000)});
+        if(!r.ok)throw Error("Minecraft");return r.json();
+    };
+    const {id}=await load("https://api.minecraftservices.com/minecraft/profile/lookup/name/"+name);
+    if(!/^[a-f0-9]{32}$/i.test(id))throw Error("Minecraft ID");
+    const profile=await load("https://sessionserver.mojang.com/session/minecraft/profile/"+id);
+    const skin=JSON.parse(atob(profile.properties.find(p=>p.name==="textures").value)).textures.SKIN.url;
+    if(!/^https?:\/\/textures\.minecraft\.net\/texture\/[a-f0-9]+$/i.test(skin))throw Error("Minecraft skin");
+    return skin.replace("http:","https:");
+}
+
     const commands = {
 
         "discord-login": async () => {
 
             logoutRequested = false;
 
-            await openUrl(WORKER_URL + "/api/discord/login");
+            const state=crypto.randomUUID().replace(/-/g,"");
+            localStorage.setItem("sky_login",JSON.stringify({state,at:Date.now()}));
+            await openUrl(WORKER_URL + "/api/discord/login?state="+state);
 
             return true;
 
@@ -864,6 +974,11 @@
 
         "discord-logout": async () => {
 
+            localStorage.removeItem("sky_login");
+            if(SkyPush.enabled()) await SkyPush.set(false).catch(async()=>{
+                localStorage.removeItem("sky_push_device");
+                if(window.skyFirebase) await plugins().PushNotifications?.unregister().catch(()=>{});
+            });
             logoutRequested = true;
 
             try {
@@ -888,6 +1003,51 @@
             await openUrl(WIKI_URL);
 
             return true;
+
+        },
+
+        // Скин игрока для 3D-просмотра: PNG 64x64 или 64x32, до 100 КБ. Какой сервис скинов у вашего сервера, меняется в SKIN_URL.
+        "skin-get": async (nick,source="ely") => {
+
+            const SKIN_URL = "https://skinsystem.ely.by/skins/{nick}.png";
+            const name = String(nick || "");
+
+            if (!/^[A-Za-z0-9_]{3,16}$/.test(name)) return null;
+
+            try {
+                const url=await skyTexture(source,name);
+
+                const http = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.CapacitorHttp;
+
+                // Нативный запрос обходит ограничения CORS
+                if (http) {
+                    const res = await http.get({ url, responseType: "blob" });
+
+                    if (res.status === 200 && typeof res.data === "string" && res.data.length < 140000 && atob(res.data.slice(0, 12)).startsWith("\x89PNG")) {
+                        return "data:image/png;base64," + res.data;
+                    }
+
+                    return null;
+                }
+
+                const response = await fetch(url);
+
+                if (!response.ok) return null;
+
+                const bytes = new Uint8Array(await response.arrayBuffer());
+
+                if (bytes.length > 100 * 1024 || bytes[0] !== 0x89 || bytes[1] !== 0x50) return null;
+
+                let binary = "";
+
+                bytes.forEach(byte => { binary += String.fromCharCode(byte); });
+
+                return "data:image/png;base64," + btoa(binary);
+
+            }
+            catch {
+                return null;
+            }
 
         },
 
@@ -1060,6 +1220,7 @@
         "profile-telegram-status": () =>
             telegramRequest("/api/profile/telegram", { method: "GET" }),
 
+        "profile-link-status": () => telegramRequest("/api/profile/link-status",{method:"GET"}),
         "profile-telegram-link-code": () =>
             telegramRequest("/api/profile/link-code", { method: "POST" }),
 
@@ -1194,6 +1355,11 @@
         on(channel, listener) {
 
             (handlers[channel] = handlers[channel] || []).push(listener);
+            if(pendingAuth.has(channel)){
+                const payload=pendingAuth.get(channel);
+                pendingAuth.delete(channel);
+                queueMicrotask(()=>listener({},payload));
+            }
 
             return ipcRenderer;
 
@@ -1276,14 +1442,10 @@
                     });
                 } catch {}
 
-                // разрешение спрашиваем при каждом запуске, пока пользователь его не даст
-                try {
-                    const state = await LocalNotifications.checkPermissions();
-
-                    if (!state || state.display !== "granted") {
-                        await LocalNotifications.requestPermissions();
-                    }
-                } catch {}
+                if (!window.skyFirebase && !localStorage.getItem("sky_local_asked")) {
+                    localStorage.setItem("sky_local_asked","1");
+                    await LocalNotifications.requestPermissions();
+                }
 
             }
 
@@ -1325,11 +1487,11 @@
         catch {}
 
         setTimeout(pollNotices, 8000);
-        setInterval(pollNotices, NOTICE_POLL_MS);
+        (function again(){setTimeout(async()=>{try{await pollNotices()}finally{again()}},NOTICE_POLL_MS*({instant:0.3,saver:2}[window.skyPoll?.()]||1))})();
         setTimeout(pollNews, 15000);
-        setInterval(pollNews, NEWS_POLL_MS);
+        (function again(){setTimeout(async()=>{try{await pollNews()}finally{again()}},NEWS_POLL_MS*({instant:0.3,saver:2}[window.skyPoll?.()]||1))})();
         setTimeout(pollShoots, 20000);
-        setInterval(pollShoots, NEWS_POLL_MS);
+        (function again(){setTimeout(async()=>{try{await pollShoots()}finally{again()}},NEWS_POLL_MS*({instant:0.3,saver:2}[window.skyPoll?.()]||1))})();
 
         setTimeout(checkForUpdate, 6000);
         setInterval(checkForUpdate, UPDATE_CHECK_MS);

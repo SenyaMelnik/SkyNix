@@ -11,8 +11,222 @@ const {
     clipboard,
     screen,
     safeStorage,
-    powerMonitor
+    powerMonitor,
+    net: electronNet
 } = require("electron");
+
+// Используем встроенную сеть Electron (Chromium).
+// Системные настройки прокси применяются автоматически.
+// The default session always follows Windows. The separate, nonpersistent
+// session is only used for opted-in users and trusted SkyNix destinations.
+let backupSession,proxyRefresh,lastProxyRefresh=0;
+const fallbackUntil=new Map();
+const serviceHosts=new Set(["skynix-roles.skynix.workers.dev","discord.skynix.workers.dev","skynix-moderation.skynix.workers.dev","builds.skynix.workers.dev"]);
+const networkHosts=["discord.com","discordapp.com","github.com","githubusercontent.com","googleusercontent.com","drive.google.com","drive.usercontent.google.com","yandex.net","yandex.ru","yandex.com","ely.by","auth.tlauncher.org","minecraftservices.com","sessionserver.mojang.com","textures.minecraft.net","identitytoolkit.googleapis.com"];
+function trustedNetworkUrl(text){
+    try{
+        const u=new URL(text);
+        if(u.username||u.password||u.port||u.protocol!=="https:")return null;
+        return serviceHosts.has(u.hostname)||networkHosts.some(h=>u.hostname===h||u.hostname.endsWith("."+h))?u:null;
+    }catch{return null}
+}
+function refreshSystemProxy(){
+    if(proxyRefresh)return proxyRefresh;
+    if(Date.now()-lastProxyRefresh<3000)return Promise.resolve();
+    lastProxyRefresh=Date.now();
+    fallbackUntil.clear();
+    proxyRefresh=require("electron").session.defaultSession.forceReloadProxyConfig().catch(()=>{}).finally(()=>proxyRefresh=null);
+    return proxyRefresh;
+}
+async function canRetryDirect(u){
+    if(!u||!readSettings().directFallback)return false;
+    const route=await require("electron").session.defaultSession.resolveProxy(u.href).catch(()=>"");
+    return /^(PROXY|HTTPS?|SOCKS[45]?) /i.test(route);
+}
+async function directFetch(url,options){
+    if(!backupSession)backupSession=(async()=>{
+        const ses=require("electron").session.fromPartition("sky-reserve",{cache:false});
+        await ses.setProxy({mode:"direct"});
+        return ses;
+    })().catch(e=>{backupSession=null;throw e});
+    return (await backupSession).fetch(url,{...options,credentials:"omit",referrerPolicy:"no-referrer"});
+}
+function safeRepeat(u,method){
+    return method==="GET"||method==="HEAD"||(method==="POST"&&(
+        (u.hostname==="discord.skynix.workers.dev"&&u.pathname==="/api/auth/telegram-status")||
+        (u.hostname==="skynix-roles.skynix.workers.dev"&&u.pathname==="/ticket")));
+}
+function blocked(r,u){
+    if(r.headers.get("X-SkyNix-Partial")||r.headers.get("cf-mitigated")==="challenge")return true;
+    if(r.status===403)return !(serviceHosts.has(u.hostname)&&r.headers.get("content-type")?.includes("application/json"));
+    return [407,500,502,503,504,520,521,522,523,524].includes(r.status);
+}
+// Limit only the time to response headers. A large ZIP must keep its caller's download timeout.
+async function headersWithin(send,options,ms){
+    const c=new AbortController();
+    const timer=setTimeout(()=>c.abort(),ms);
+    try{return await send({...options,signal:options.signal?AbortSignal.any([options.signal,c.signal]):c.signal})}
+    finally{clearTimeout(timer)}
+}
+async function networkFetch(input,options={}){
+    const u=trustedNetworkUrl(String(input)),method=(options.method||"GET").toUpperCase();
+    const system=opts=>electronNet.fetch(input,opts);
+    if(!u||!readSettings().directFallback||!(await canRetryDirect(u)))return system(options);
+    const direct=opts=>directFetch(input,opts);
+    const active=fallbackUntil.get(u.origin)>Date.now();
+    // Never replay mutations, OAuth codes or refresh tokens after an ambiguous failure.
+    if(!safeRepeat(u,method))return active&&serviceHosts.has(u.hostname)?direct(options):system(options);
+    let primary,failure;
+    try{
+        primary=await headersWithin(active?direct:system,options,5500);
+        if(!blocked(primary,u))return primary;
+    }catch(e){
+        if(options.signal?.aborted||/CERT_|SSL_/.test(e.message))throw e;
+        failure=e;
+    }
+    fallbackUntil.delete(u.origin);
+    if(!active&&!readSettings().directFallback){
+        if(primary)return primary;
+        throw failure;
+    }
+    try{
+        const reserve=await (active?system:direct)(options);
+        if(!primary||(!blocked(reserve,u)&&(reserve.ok||!primary.ok))){
+            await primary?.body?.cancel().catch(()=>{});
+            if(!active&&reserve.ok&&!blocked(reserve,u))fallbackUntil.set(u.origin,Date.now()+90000);
+            return reserve;
+        }
+        await reserve.body?.cancel().catch(()=>{});
+    }catch(e){if(!primary)throw e}
+    return primary;
+}
+ipcMain.handle("sky-api-fetch",async(event,req)=>{
+    const u=trustedNetworkUrl(req?.url);
+    if(event.sender!==mainWindow?.webContents||!u||!serviceHosts.has(u.hostname)||
+        !["GET","POST"].includes(req.method)||u.hostname==="builds.skynix.workers.dev"||
+        !(u.hostname==="skynix-roles.skynix.workers.dev"?u.pathname==="/ticket":u.pathname.startsWith("/api/")))return null;
+    const headers={};
+    for(const [k,v] of Object.entries(req.headers||{})){
+        if(["content-type","authorization","x-discord-session"].includes(k.toLowerCase()))headers[k]=v;
+    }
+    const r=await networkFetch(u.href,{method:req.method,headers,body:req.body||undefined,redirect:"error",signal:AbortSignal.timeout(20000)});
+    return {status:r.status,body:await r.text(),type:r.headers.get("content-type")||"application/json"};
+});
+ipcMain.handle("sky-network-refresh",async event=>{
+    if(event.sender===mainWindow?.webContents)await refreshSystemProxy();
+});
+
+
+let directRoles=null;
+function closeDirectRoles(){
+    const old=directRoles;
+    directRoles=null;
+    old?.close();
+}
+ipcMain.handle("roles-direct",async(event,ticket)=>{
+    const sender=event.sender;
+    if(sender!==mainWindow?.webContents||typeof ticket!=="string"||
+       !/^\d{15,22}\.\d{13}\.[a-f0-9]{64}$/.test(ticket)||
+       ticket.split(".")[0]!==discordSession?.userId||
+       !(await canRetryDirect(new URL("https://skynix-roles.skynix.workers.dev/live"))))return false;
+    if(!readSettings().directFallback||sender.isDestroyed())return false;
+    closeDirectRoles();
+    const ws=new (require("undici").WebSocket)("wss://skynix-roles.skynix.workers.dev/live?t="+ticket);
+    directRoles=ws;
+    const emit=type=>{if(!sender.isDestroyed()&&directRoles===ws)sender.send("roles-direct-event",ticket,type)};
+    ws.onopen=()=>emit("open");
+    ws.onmessage=e=>{if(["changed","pong"].includes(e.data))emit(e.data)};
+    ws.onerror=()=>{emit("close");if(directRoles===ws)closeDirectRoles()};
+    ws.onclose=()=>{emit("close");if(directRoles===ws)directRoles=null};
+    return true;
+});
+ipcMain.on("roles-direct-control",(event,ticket,command)=>{
+    if(event.sender!==mainWindow?.webContents||!directRoles||directRoles.url!=="wss://skynix-roles.skynix.workers.dev/live?t="+ticket)return;
+    if(command==="close")closeDirectRoles();
+    else if(command==="ping"&&directRoles.readyState===1)directRoles.send("ping");
+});
+ipcMain.handle("sky-route-check",async event=>{
+    if(event.sender!==mainWindow?.webContents)return [];
+    return Promise.all([
+        ["SkyNix","https://discord.skynix.workers.dev/api/auth/config",200],
+        ["Discord","https://discord.com/api/v10/gateway",200],
+        ["Telegram","https://skynix-moderation.skynix.workers.dev/api/profile/telegram",401],
+        ["Сборки","https://builds.skynix.workers.dev/api/builds/list",401],
+        ["Роли","https://skynix-roles.skynix.workers.dev/health",200]
+    ].map(async ([name,url,status])=>{
+        async function probe(send){
+            try{
+                const r=await send(url,{signal:AbortSignal.timeout(6000),credentials:"omit",redirect:"error",cache:"no-store"});
+                const data=await r.json().catch(()=>null);
+                return r.status===status&&data?"доступен":"ошибка "+(Number(data?.code)||r.status);
+            }catch{return "нет связи"}
+        }
+        const normal=await probe((url,opts)=>electronNet.fetch(url,opts));
+        let result=name+" — "+normal;
+        if(normal!=="доступен"&&await canRetryDirect(new URL(url))){
+            const alt=await probe(directFetch);
+            result+=" · напрямую — "+alt;
+            if(alt==="доступен")fallbackUntil.set(new URL(url).origin,Date.now()+90000);
+        }
+        return result;
+    }));
+});
+
+let renewalJob=null;
+async function renewLogin(force){
+    const s=discordSession;
+    if(!s?.ticket||(!force && s.expiresAt>Date.now()+240000))return;
+    if(renewalJob)return renewalJob;
+    renewalJob=(async()=>{
+        const r=await networkFetch(WORKER_URL+"/api/auth/renew",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ticket:s.ticket,accessToken:s.accessToken,force}),signal:AbortSignal.timeout(15000)});
+        if(!r.ok)return;
+        const {session}=await r.json();
+        if(session?.ticket===s.ticket && discordSession?.ticket===s.ticket && session.userId===s.userId && session.accessToken!==s.accessToken){
+            discordSession=session;saveDiscordSession(session);sendDiscordSession(session);
+        }
+    })().finally(()=>renewalJob=null);
+    return renewalJob;
+}
+ipcMain.handle("session-sync",async(event,s)=>{
+    if(event.sender!==mainWindow?.webContents || !s?.userId || !s.accessToken || !Number.isFinite(s.expiresAt))throw Error("Некорректный сеанс");
+    const was=discordSession;
+    if(discordSession?.accessToken!==s.accessToken){
+        const r=await networkFetch(WORKER_URL+"/api/discord/me",{headers:{Authorization:"Bearer "+Buffer.from(JSON.stringify(s)).toString("base64")},signal:AbortSignal.timeout(15000)});
+        if(!r.ok)throw Error("Повторите вход через несколько секунд.");
+        s=(await r.json()).session;
+    }
+    if(!s || was!==discordSession)throw Error("Сеанс изменился");
+    if(JSON.stringify(discordSession)!==JSON.stringify(s)){discordSession=s;saveDiscordSession(s);}
+    discordLogoutRequested=false;
+});
+globalThis.fetch=async (input,init={})=>{
+    const url=String(input),headers=new Headers(init.headers);
+    const get=(init.method||"GET")==="GET";
+    const auth=/^https:\/\/(discord|builds|skynix-moderation)\.skynix\.workers\.dev\//.test(url) && (headers.has("Authorization")||headers.has("X-Discord-Session"));
+    const uid=discordSession?.userId;
+    let refreshRejected=false;
+    for(let i=0;i<3;i++){
+        if(auth&&uid){
+            await renewLogin(refreshRejected).catch(()=>{});
+            if(discordSession?.userId!==uid)throw Error("Аккаунт изменился");
+            if(headers.has("Authorization"))headers.set("Authorization","Bearer "+getEncodedDiscordSession());
+            if(headers.has("X-Discord-Session"))headers.set("X-Discord-Session",getEncodedDiscordSession());
+        }
+        try{
+            const r=await networkFetch(input,{...init,headers,signal:init.signal||AbortSignal.timeout(30000)});
+            if(i===2 || !((get&&[502,503,504].includes(r.status))||(auth&&r.status===401&&i===0)))return r;
+            refreshRejected=r.status===401;
+            await r.body?.cancel().catch(()=>{});
+        }catch(e){
+            if(!get||i===2||init.signal?.aborted)throw e;
+            if(i===0)try{await require("electron").session.defaultSession.forceReloadProxyConfig()}catch{}
+        }
+        await new Promise(resolve=>setTimeout(resolve,400*(i+1)));
+    }
+};
+
+
+console.log("[Network] Using Electron Chromium network");
 
 const {
     autoUpdater
@@ -31,11 +245,11 @@ const {
 // ============================================================
 // SKY NIX
 // main.js
-// Version 2.3.1
+// Version 27.0.0
 // ============================================================
 
 // CONFIG
-const APP_VERSION = "2.3.1";
+const APP_VERSION = "27.0.0";
 const WORKER_URL = "https://discord.skynix.workers.dev";
 const TELEGRAM_WORKER_URL = "https://skynix-moderation.skynix.workers.dev";
 const DISCORD_LOGIN_URL = "https://discord.skynix.workers.dev/api/discord/login";
@@ -87,7 +301,8 @@ let updatePromptShown = false;
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!gotSingleInstanceLock) {
-    app.quit();
+    app.exit(0);
+    return;
 }
 
 // ============================================================
@@ -116,7 +331,7 @@ function getProtocolUrlFromArgs(argv) {
     for (const argument of argv) {
         if (
             typeof argument === "string" &&
-            argument.startsWith("skynix://")
+            /^skynix:\/\//i.test(argument)
         ) {
             return argument;
         }
@@ -134,12 +349,32 @@ function getProtocolUrlFromArgs(argv) {
 let discordLoginPendingUntil = 0;
 let discordLoginState = null;
 
+// Renderer announces readiness after installing its listener, including on cold launch.
+let googleReceiver=null;
+let pendingGoogleUrl="";
+function flushGoogle(){
+    const wc=mainWindow?.webContents;
+    if(!pendingGoogleUrl||!wc||wc.isDestroyed()||googleReceiver!==wc)return;
+    wc.send("google-return",pendingGoogleUrl);
+    pendingGoogleUrl="";
+    log.info("Google: возврат передан окну входа");
+}
+ipcMain.on("google-ready",event=>{
+    if(event.sender!==mainWindow?.webContents)return;
+    googleReceiver=event.sender;
+    flushGoogle();
+});
 function handleDiscordCallback(callbackUrl) {
-    if (typeof callbackUrl !== "string") return;
-
-    if (!callbackUrl.startsWith("skynix://")) return;
-
-    if (callbackUrl.length > 16000) return;
+    if(typeof callbackUrl!=="string"||callbackUrl.length>16000)return;
+    let uri;
+    try{uri=new URL(callbackUrl)}catch{return}
+    if(uri.protocol!=="skynix:"||uri.username||uri.password||uri.port||!["","/"].includes(uri.pathname))return;
+    if(uri.hostname.toLowerCase()==="google"){
+        pendingGoogleUrl="skynix://google?"+uri.searchParams.toString();
+        flushGoogle();
+        return;
+    }
+    if(uri.hostname.toLowerCase()!=="login")return;
 
     if (Date.now() > discordLoginPendingUntil) {
         log.warn("Discord callback отклонён: вход не запускался из приложения.");
@@ -307,18 +542,54 @@ function L(text) {
     return currentLang() === "en" && EN_TEXT[text] ? EN_TEXT[text] : text;
 }
 
+// Категории уведомлений и общие настройки показа
+const NOTIFY_DEFAULT = { moderation: true, news: true, shoots: true, builds: true, desktop: true, sound: false };
+
 function readSettings() {
-    const defaults = { autostart: true, closeToTray: true, lang: "ru" };
+    const defaults = {
+        autostart: true,
+        directFallback: false,
+        closeToTray: true,
+        lang: "ru",
+        startMinimized: false,
+        onGameLaunch: "nothing",
+        pollMode: "balanced",
+        notify: { ...NOTIFY_DEFAULT }
+    };
+
     try {
         const raw = JSON.parse(fs.readFileSync(settingsPath(), "utf8"));
+        const notify = { ...NOTIFY_DEFAULT };
+
+        if (raw.notify && typeof raw.notify === "object") {
+            for (const key of Object.keys(NOTIFY_DEFAULT)) {
+                if (typeof raw.notify[key] === "boolean") notify[key] = raw.notify[key];
+            }
+        }
+
         return {
             autostart: raw.autostart !== false,
+            directFallback:raw.directFallback===true,
             closeToTray: raw.closeToTray !== false,
-            lang: raw.lang === "en" ? "en" : "ru"
+            lang: raw.lang === "en" ? "en" : "ru",
+            startMinimized: raw.startMinimized === true,
+            onGameLaunch: ["nothing", "minimize", "tray"].includes(raw.onGameLaunch) ? raw.onGameLaunch : "nothing",
+            pollMode: ["saver", "balanced", "instant"].includes(raw.pollMode) ? raw.pollMode : "balanced",
+            notify
         };
     } catch {
         return defaults;
     }
+}
+
+function notifyAllowed(category) {
+    const notify = readSettings().notify;
+
+    return notify.desktop && notify[category] !== false;
+}
+
+function notifySilent() {
+    return !readSettings().notify.sound;
 }
 
 function writeSettings(value) {
@@ -652,8 +923,7 @@ async function telegramRequest(
     }
     catch {
         throw new Error(
-            "Telegram Worker вернул некорректный ответ:\n" +
-            text
+            /error code: 1101/i.test(text)?"Сбой сервиса Telegram (Cloudflare 1101).":"Некорректный ответ сервиса Telegram (HTTP "+response.status+")."
         );
     }
 
@@ -1249,6 +1519,7 @@ function createWindow() {
             show: false
         });
 
+    mainWindow.webContents.on("did-start-loading",()=>{googleReceiver=null});
     mainWindow.loadFile(
         path.join(
             __dirname,
@@ -1299,7 +1570,8 @@ function createWindow() {
              * показываем.
              */
             if (
-                !startedAtWindowsLogin
+                !startedAtWindowsLogin &&
+                !readSettings().startMinimized
             ) {
                 mainWindow.show();
             }
@@ -1326,7 +1598,7 @@ function createWindow() {
     mainWindow.on(
         "closed",
         () => {
-            mainWindow = null;
+            closeDirectRoles();mainWindow = null;
         }
     );
 }
@@ -2134,7 +2406,7 @@ ipcMain.handle(
         discordSession =
             null;
 
-        deleteDiscordSession();
+        closeDirectRoles();deleteDiscordSession();
 
         if (mainWindow) {
             mainWindow.webContents.send(
@@ -2466,6 +2738,8 @@ function buildNoticeView(notice) {
 }
 
 function showNativeNotice(view) {
+    if (!notifyAllowed("moderation")) return;
+
     try {
         if (!Notification.isSupported()) return;
 
@@ -2486,6 +2760,7 @@ function showNativeNotice(view) {
             options.icon = iconPath;
         }
 
+        options.silent = notifySilent();
         const toast = new Notification(options);
 
         toast.on(
@@ -2686,15 +2961,78 @@ let lastPollAt = 0;
 let lastSlowPoll = 0;
 let pollTimer = null;
 
-function pollDelay() {
-    const active =
+const POLL_SCALE = { saver: 2, balanced: 1, instant: 0.3 };
+
+function pollScale() {
+    return discordSession?.status==="member" ? POLL_SCALE[readSettings().pollMode] || 1 : discordSession?.status==="recruit" ? 1 : 2;
+}
+
+function pollActive() {
+    return Boolean(
         mainWindow &&
         !mainWindow.isDestroyed() &&
         mainWindow.isVisible() &&
         !mainWindow.isMinimized() &&
-        mainWindow.isFocused();
+        mainWindow.isFocused()
+    );
+}
 
-    return active ? 3 * 60 * 1000 : 10 * 60 * 1000;
+function pollDelay() {
+    return Math.max(30 * 1000, (pollActive() ? 3 : 10) * 60 * 1000 * pollScale());
+}
+
+// Вышло обновление установленной сборки: один запрос каталога за медленный цикл
+const notifiedBuildUpdates = {};
+
+function showBuildToast(title, body) {
+    try {
+        if (!Notification.isSupported() || !notifyAllowed("builds")) return;
+
+        const options = { title: "SkyNix — " + L(title), body: String(body || "").slice(0, 220), silent: notifySilent() };
+        const iconPath = path.join(__dirname, "assets", "icon.ico");
+
+        if (fs.existsSync(iconPath)) options.icon = iconPath;
+
+        const toast = new Notification(options);
+
+        toast.on("click", () => {
+            showMainWindow();
+
+            try {
+                if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("open-builds");
+            } catch {}
+        });
+
+        toast.show();
+    } catch {}
+}
+
+async function pollBuildUpdates() {
+    if (!readSettings().notify.builds) return;
+
+    const state = lcReadState();
+
+    if (!Object.keys(state.builds).length) return;
+
+    let list;
+
+    try {
+        list = await buildsJson("/api/builds/list");
+    }
+    catch {
+        return;
+    }
+
+    for (const info of list.builds || []) {
+        const record = state.builds[info.id];
+
+        if (!record) continue;
+
+        if (Date.parse(info.updatedAt) > Date.parse(record.updatedAt) && notifiedBuildUpdates[info.id] !== info.updatedAt) {
+            notifiedBuildUpdates[info.id] = info.updatedAt;
+            showBuildToast("Обновление сборки", `Вышло обновление сборки «${info.name}» (${info.version}).`);
+        }
+    }
 }
 
 async function pollEverything(force) {
@@ -2709,15 +3047,15 @@ async function pollEverything(force) {
 
     await pollModerationNotices();
 
-    // Новости и съёмки меняются редко: раз в 10 минут (окно открыто) или 20 минут (трей).
-    // При возврате в окно обновляем не чаще раза в 2 минуты.
-    const slowEvery = pollDelay() === 3 * 60 * 1000 ? 10 * 60 * 1000 : 20 * 60 * 1000;
+    // Новости, съёмки и обновления сборок меняются редко
+    const slowEvery = (pollActive() ? 10 : 20) * 60 * 1000 * pollScale();
     const minGap = force ? 2 * 60 * 1000 : slowEvery;
 
     if (Date.now() - lastSlowPoll >= minGap) {
         lastSlowPoll = Date.now();
         await pollNews();
         await pollShoots();
+        await pollBuildUpdates();
     }
 }
 
@@ -2740,7 +3078,9 @@ function setupModerationNotices() {
     schedulePoll();
 
     // Открыли окно: обновляем сразу (не чаще раза в минуту)
+    powerMonitor.on("resume",()=>{refreshSystemProxy().catch(()=>{})});
     app.on("browser-window-focus", () => {
+        if(Date.now()-lastProxyRefresh>30000)refreshSystemProxy().catch(()=>{});
         if (Date.now() - lastPollAt > 60 * 1000) pollEverything(true);
         schedulePoll();
     });
@@ -2824,6 +3164,7 @@ ipcMain.handle(
     )
 );
 
+ipcMain.handle("profile-link-status",()=>telegramProfileRequest("/api/profile/link-status","GET"));
 ipcMain.handle(
     "profile-telegram-link-code",
     () => telegramProfileRequest(
@@ -3840,21 +4181,38 @@ ipcMain.handle("minecraft-status", async () => {
 ipcMain.handle("settings-get", () => readSettings());
 
 ipcMain.handle("settings-set", (event, patch) => {
-    const next = Object.assign(readSettings(), {
-        autostart: patch && typeof patch.autostart === "boolean" ? patch.autostart : undefined,
-        closeToTray: patch && typeof patch.closeToTray === "boolean" ? patch.closeToTray : undefined,
-        lang: patch && (patch.lang === "en" || patch.lang === "ru") ? patch.lang : undefined
-    });
     const current = readSettings();
-    const merged = {
-        autostart: next.autostart === undefined ? current.autostart : next.autostart,
-        closeToTray: next.closeToTray === undefined ? current.closeToTray : next.closeToTray,
-        lang: next.lang === undefined ? current.lang : next.lang
-    };
+    const p = patch || {};
+    const merged = { ...current, notify: { ...current.notify } };
+
+    if(typeof p.directFallback==="boolean"){
+        merged.directFallback=p.directFallback;
+        if(!p.directFallback&&directRoles){
+            const ticket=new URL(directRoles.url).searchParams.get("t");
+            closeDirectRoles();
+            mainWindow?.webContents.send("roles-direct-event",ticket,"close");
+        }
+        fallbackUntil.clear();
+    }
+    if (typeof p.autostart === "boolean") merged.autostart = p.autostart;
+    if (typeof p.closeToTray === "boolean") merged.closeToTray = p.closeToTray;
+    if (p.lang === "en" || p.lang === "ru") merged.lang = p.lang;
+    if (typeof p.startMinimized === "boolean") merged.startMinimized = p.startMinimized;
+    if (["nothing", "minimize", "tray"].includes(p.onGameLaunch)) merged.onGameLaunch = p.onGameLaunch;
+    if (["saver", "balanced", "instant"].includes(p.pollMode)) merged.pollMode = p.pollMode;
+
+    if (p.notify && typeof p.notify === "object") {
+        for (const key of Object.keys(NOTIFY_DEFAULT)) {
+            if (typeof p.notify[key] === "boolean") merged.notify[key] = p.notify[key];
+        }
+    }
+
     writeSettings(merged);
+
     if (merged.lang !== current.lang && tray && buildTrayMenu) {
         try { buildTrayMenu(); } catch {}
     }
+
     if (process.platform === "win32") {
         try {
             app.setLoginItemSettings({
@@ -3864,6 +4222,12 @@ ipcMain.handle("settings-set", (event, patch) => {
             });
         } catch {}
     }
+
+    // Режим опроса изменился: пересоздаём расписание
+    if (merged.pollMode !== current.pollMode) {
+        try { schedulePoll(); } catch {}
+    }
+
     return merged;
 });
 
@@ -3975,7 +4339,7 @@ function friendlyNetworkError(error) {
 
     if (
         ["ECONNRESET", "EPIPE", "ETIMEDOUT", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"].includes(code) ||
-        /fetch failed|socket hang up|ECONNRESET/i.test(text)
+        /fetch failed|socket hang up|ECONNRESET|net::ERR_|aborted|timed out/i.test(text)
     ) {
         return new Error("Соединение прервалось. Проверьте интернет и попробуйте ещё раз.");
     }
@@ -4582,7 +4946,7 @@ async function openMega(info, probeOnly) {
         return { stream: null, size, name, close() { } };
     }
 
-    const stream = file.download();
+    const stream = file.download({maxConnections:2});
 
     return { stream, size, name, close: () => stream.destroy() };
 }
@@ -4615,6 +4979,89 @@ ipcMain.handle("builds-list", async () => {
     return { builds: data.builds || [], canUpload: data.canUpload !== false };
 });
 
+/* ---------------- общее скачивание сборки (для .zip в «Загрузки» и для установки в лаунчер) ---------------- */
+
+// Открывает источник: файл из R2 через воркер или ссылку на Google Диск, Яндекс Диск, MEGA
+async function openBuildSource(id, info, controller) {
+    if (info.source === "link") {
+        const linkData = await buildsJson(`/api/builds/link?id=${encodeURIComponent(id)}`);
+
+        return openLinkStream(parseBuildLink(linkData.url), controller.signal, false);
+    }
+
+    const response = await fetch(
+        `${BUILDS_WORKER_URL}/api/builds/download?id=${encodeURIComponent(id)}`,
+        { headers: buildsHeaders(), signal: controller.signal }
+    );
+
+    if (!response.ok || !response.body) {
+        let message = `Не удалось скачать (${response.status}).`;
+
+        try {
+            const data = await response.json();
+            if (data && data.error) message = data.error;
+        }
+        catch { }
+
+        throw new Error(message);
+    }
+
+    const stream = bdReadable.fromWeb(response.body);
+
+    return {
+        stream,
+        size: Number(response.headers.get("content-length")) || 0,
+        close: () => stream.destroy()
+    };
+}
+
+// Записывает источник в файл с прогрессом и проверками (это .zip, совпала контрольная сумма)
+async function saveBuildSource(source, temp, info, id, controller) {
+    const onAbort = () => source.close();
+
+    controller.signal.addEventListener("abort", onAbort);
+
+    const total = source.size || info.size || 0;
+    const hash = bdCrypto.createHash("sha256");
+
+    let received = 0;
+    let last = 0;
+
+    const counter = new bdTransform({
+        transform(chunk, encoding, callback) {
+            hash.update(chunk);
+            received += chunk.length;
+
+            if (Date.now() - last > 120) {
+                last = Date.now();
+                sendBuildsProgress({ id, phase: "download", received, total });
+            }
+
+            callback(null, chunk);
+        }
+    });
+
+    try {
+        await bdPipeline(source.stream, counter, fs.createWriteStream(temp));
+    }
+    finally {
+        controller.signal.removeEventListener("abort", onAbort);
+    }
+
+    sendBuildsProgress({ id, phase: "download", received, total: total || received });
+
+    if (source.size && received!==source.size) throw Error("Загрузка прервана, размер файла не совпадает.");
+    if (!looksLikeZip(temp)) {
+        throw new Error("Скачался не архив. Проверьте ссылку: доступ к файлу должен быть открыт, а файл должен быть .zip.");
+    }
+
+    if (info.sha256 && hash.digest("hex") !== info.sha256) {
+        throw new Error("Файл скачался с ошибкой: контрольная сумма не совпала. Попробуйте ещё раз.");
+    }
+
+    return received;
+}
+
 ipcMain.handle("builds-download", async (event, id) => {
     if (!BUILD_ID_RE.test(String(id))) throw new Error("Некорректная сборка.");
     if (buildDownloads.has(id)) throw new Error("Эта сборка уже скачивается.");
@@ -4635,78 +5082,16 @@ ipcMain.handle("builds-download", async (event, id) => {
     let received = 0;
 
     try {
-        let source;
-
-        if (info.source === "link") {
-            const linkData = await buildsJson(`/api/builds/link?id=${encodeURIComponent(id)}`);
-
-            source = await openLinkStream(parseBuildLink(linkData.url), controller.signal, false);
-        }
-        else {
-            const response = await fetch(
-                `${BUILDS_WORKER_URL}/api/builds/download?id=${encodeURIComponent(id)}`,
-                { headers: buildsHeaders(), signal: controller.signal }
-            );
-
-            if (!response.ok || !response.body) {
-                let message = `Не удалось скачать (${response.status}).`;
-
-                try {
-                    const data = await response.json();
-                    if (data && data.error) message = data.error;
-                }
-                catch { }
-
-                throw new Error(message);
+        for(let attempt=0;;attempt++){
+            try{
+                const source=await openBuildSource(id,info,controller);
+                received=await saveBuildSource(source,temp,info,id,controller);
+                break;
+            }catch(e){
+                if(controller.signal.aborted||attempt>=2||!/ECONN|ETIMEDOUT|network|fetch failed|interrupted|terminated|socket|ERR_|прерва|premature close/i.test(e.message+" "+e.code))throw e;
+                await refreshSystemProxy();
+                await new Promise(resolve=>setTimeout(resolve,900*(attempt+1)));
             }
-
-            const stream = bdReadable.fromWeb(response.body);
-
-            source = {
-                stream,
-                size: Number(response.headers.get("content-length")) || 0,
-                close: () => stream.destroy()
-            };
-        }
-
-        const onAbort = () => source.close();
-
-        controller.signal.addEventListener("abort", onAbort);
-
-        const total = source.size || info.size || 0;
-        const hash = bdCrypto.createHash("sha256");
-
-        let last = 0;
-
-        const counter = new bdTransform({
-            transform(chunk, encoding, callback) {
-                hash.update(chunk);
-                received += chunk.length;
-
-                if (Date.now() - last > 120) {
-                    last = Date.now();
-                    sendBuildsProgress({ id, received, total });
-                }
-
-                callback(null, chunk);
-            }
-        });
-
-        try {
-            await bdPipeline(source.stream, counter, fs.createWriteStream(temp));
-        }
-        finally {
-            controller.signal.removeEventListener("abort", onAbort);
-        }
-
-        sendBuildsProgress({ id, received, total: total || received });
-
-        if (!looksLikeZip(temp)) {
-            throw new Error("Скачался не архив. Проверьте ссылку: доступ к файлу должен быть открыт, а файл должен быть .zip.");
-        }
-
-        if (info.sha256 && hash.digest("hex") !== info.sha256) {
-            throw new Error("Файл скачался с ошибкой: контрольная сумма не совпала. Попробуйте ещё раз.");
         }
 
         fs.renameSync(temp, target);
@@ -4817,7 +5202,7 @@ ipcMain.handle("builds-save", async (event, payload) => {
         const result = await buildsJson("/api/builds/link", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id, meta, link: { url: info.url }, size })
+            body: JSON.stringify({ id, meta, link: { url: info.url }, size, patch:data.patch })
         });
 
         pickedBuildFile = null;
@@ -4860,6 +5245,869 @@ ipcMain.handle("builds-delete", async (event, id) => {
     if (!BUILD_ID_RE.test(String(id))) throw new Error("Некорректная сборка.");
 
     await buildsJson(`/api/builds?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+
+    return true;
+});
+
+
+// ============================================================
+// ЛАУНЧЕР: сборки ставятся как экземпляры PineconeMC (форк Prism Launcher),
+// который лежит в папке данных SkyNix. Вход в аккаунт (Ely.by или Microsoft) игрок
+// выполняет только внутри самого лаунчера: SkyNix не трогает файлы аккаунтов.
+// Формат сборки: zip-экспорт экземпляра из лаунчера (в нём есть instance.cfg и папка .minecraft).
+// ============================================================
+
+const PINECONE_VERSION = "11.1.2";
+
+// ВПИШИТЕ контрольную сумму: скачайте файл PineconeMC-Windows-MSVC-Portable-<версия>.zip
+// со страницы https://github.com/ElyPrismLauncher/Launcher/releases и выполните в PowerShell:
+//   Get-FileHash .\PineconeMC-Windows-MSVC-Portable-11.1.2.zip -Algorithm SHA256
+// Пока сумма пустая, приложение не скачивает лаунчер (так защищаемся от подмены файла).
+const PINECONE_SHA256 = "BEDA3BD6CA041D6A3777DDFA0669FE8FAD3DBDB3B784DC5F4EEE31E1A7B62A3D";
+
+const PINECONE_ZIP_URL =
+    `https://github.com/ElyPrismLauncher/Launcher/releases/download/${PINECONE_VERSION}/PineconeMC-Windows-MSVC-Portable-${PINECONE_VERSION}.zip`;
+
+// Адрес сервера, куда игра заходит сразу после запуска. Пусто: игрок выбирает сервер сам.
+const LAUNCHER_JOIN_SERVER = "";
+
+const { spawn: lcSpawn } = require("child_process");
+
+// Файлы игрока, которые обновление сборки не трогает
+const LC_KEEP = ["saves", "screenshots", "options.txt", "optionsof.txt", "optionsshaders.txt", "servers.dat", "logs", "crash-reports"];
+
+// Папки, которые проверяются перед запуском (mods строго: лишние моды тоже считаются изменением)
+const LC_CHECKED = [
+    { dir: "config", strictExtras: true },
+    { dir: "mods", strictExtras: true },
+    { dir: "resourcepacks", strictExtras: false },
+    { dir: "shaderpacks", strictExtras: false }
+];
+
+const lcRoot = () => path.join(app.getPath("userData"), "launcher");
+const lcPrismDir = () => path.join(lcRoot(), "pinecone");
+const lcInstancesDir = () => path.join(lcPrismDir(), "instances");
+const lcDownloadsDir = () => path.join(lcRoot(), "downloads");
+const lcStateFile = () => path.join(lcRoot(), "installed.json");
+
+function lcEnsureDirs() {
+    fs.mkdirSync(lcInstancesDir(), { recursive: true });
+    fs.mkdirSync(lcDownloadsDir(), { recursive: true });
+}
+
+function lcReadState() {
+    try {
+        const data = JSON.parse(fs.readFileSync(lcStateFile(), "utf8"));
+
+        return data && data.builds && typeof data.builds === "object" ? data : { builds: {} };
+    }
+    catch {
+        return { builds: {} };
+    }
+}
+
+function lcWriteState(state) {
+    fs.mkdirSync(lcRoot(), { recursive: true });
+
+    const temp = lcStateFile() + ".tmp";
+
+    fs.writeFileSync(temp, JSON.stringify(state, null, 2), "utf8");
+    fs.renameSync(temp, lcStateFile());
+}
+
+function lcRun(command, args) {
+    return new Promise((resolve, reject) => {
+        const child = lcSpawn(command, args, { windowsHide: true });
+
+        let stderr = "";
+
+        if (child.stderr) child.stderr.on("data", chunk => { stderr += chunk; });
+
+        child.on("error", reject);
+        child.on("close", code => {
+            if (code === 0) resolve();
+            else reject(new Error(stderr.trim().slice(0, 300) || `Код выхода ${code}`));
+        });
+    });
+}
+
+async function lcExtract(zip, dest) {
+    fs.mkdirSync(dest, { recursive: true });
+
+    if (process.platform === "win32") {
+        try {
+            await lcRun("tar.exe", ["-xf", zip, "-C", dest]);
+            return;
+        }
+        catch {
+            // запасной способ ниже
+        }
+
+        const esc = text => String(text).replace(/'/g, "''");
+
+        await lcRun("powershell.exe", [
+            "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+            `Expand-Archive -LiteralPath '${esc(zip)}' -DestinationPath '${esc(dest)}' -Force`
+        ]);
+
+        return;
+    }
+
+    await lcRun("unzip", ["-q", "-o", zip, "-d", dest]);
+}
+
+// Имена файлов внутри zip (читаем только оглавление) для проверки до распаковки
+function zipEntryNames(file) {
+    const fd = fs.openSync(file, "r");
+
+    try {
+        const size = fs.fstatSync(fd).size;
+        const tailLength = Math.min(size, 65557);
+        const tail = Buffer.alloc(tailLength);
+
+        fs.readSync(fd, tail, 0, tailLength, size - tailLength);
+
+        let eocd = -1;
+
+        for (let i = tailLength - 22; i >= 0; i--) {
+            if (tail.readUInt32LE(i) === 0x06054b50) {
+                eocd = i;
+                break;
+            }
+        }
+
+        if (eocd < 0) throw new Error("Повреждённый архив: нет оглавления.");
+
+        const total = tail.readUInt16LE(eocd + 10);
+        const cdSize = tail.readUInt32LE(eocd + 12);
+        const cdOffset = tail.readUInt32LE(eocd + 16);
+
+        if (total === 0xFFFF || cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF) {
+            throw new Error("Архив слишком большой или нестандартный (ZIP64). Экспортируйте сборку из лаунчера обычным zip.");
+        }
+
+        if (cdSize > 64 * 1024 * 1024) throw new Error("Слишком большое оглавление архива.");
+
+        const cd = Buffer.alloc(cdSize);
+
+        fs.readSync(fd, cd, 0, cdSize, cdOffset);
+
+        const names = [];
+        let pos = 0;
+
+        while (pos + 46 <= cdSize && cd.readUInt32LE(pos) === 0x02014b50) {
+            const nameLength = cd.readUInt16LE(pos + 28);
+            const extraLength = cd.readUInt16LE(pos + 30);
+            const commentLength = cd.readUInt16LE(pos + 32);
+
+            if (((cd.readUInt32LE(pos+38)>>>16)&0xf000)===0xa000) throw Error("Ссылки внутри архива запрещены.");
+            names.push(cd.slice(pos + 46, pos + 46 + nameLength).toString("utf8"));
+
+            pos += 46 + nameLength + extraLength + commentLength;
+        }
+
+        return names;
+    }
+    finally {
+        fs.closeSync(fd);
+    }
+}
+
+function lcAssertSafeNames(names) {
+    if (names.length > 200000) throw new Error("В архиве слишком много файлов.");
+
+    for (const raw of names) {
+        const name = raw.replace(/\\/g, "/");
+
+        if (name.startsWith("/") || /^[A-Za-z]:/.test(name) || name.split("/").includes("..")) {
+            throw new Error("В архиве небезопасные пути. Установка остановлена.");
+        }
+    }
+}
+
+// Возвращает папку, в которой лежит instance.cfg: "" (в корне), имя папки или null
+function lcFindInstanceRoot(names) {
+    const clean = names.map(name => name.replace(/\\/g, "/"));
+
+    if (clean.includes("instance.cfg")) return "";
+
+    for (const name of clean) {
+        const match = name.match(/^([^/]+)\/instance\.cfg$/);
+
+        if (match) return match[1];
+    }
+
+    return null;
+}
+
+function lcFindExe() {
+    const dir = lcPrismDir();
+
+    if (!fs.existsSync(dir)) return null;
+
+    let names;
+
+    try {
+        names = fs.readdirSync(dir).filter(name => /\.exe$/i.test(name));
+    }
+    catch {
+        return null;
+    }
+
+    for (const wanted of ["pineconemc.exe", "prismlauncher.exe", "elyprismlauncher.exe"]) {
+        const found = names.find(name => name.toLowerCase() === wanted);
+
+        if (found) return path.join(dir, found);
+    }
+
+    const guess = names.find(name => /(prism|pinecone|ely)/i.test(name) && !/(updater|unins|crash)/i.test(name));
+
+    return guess ? path.join(dir, guess) : null;
+}
+
+function lcFlatten(dir) {
+    const entries = fs.readdirSync(dir);
+
+    if (entries.some(name => /\.exe$/i.test(name))) return;
+
+    const folders = entries.filter(name => fs.statSync(path.join(dir, name)).isDirectory());
+
+    if (folders.length !== 1) return;
+
+    const inner = path.join(dir, folders[0]);
+
+    for (const name of fs.readdirSync(inner)) {
+        fs.renameSync(path.join(inner, name), path.join(dir, name));
+    }
+
+    fs.rmdirSync(inner);
+}
+
+// Скачивает PineconeMC один раз: только фиксированную версию, только с GitHub, с проверкой SHA-256
+async function lcEnsureLauncher(progressId) {
+    const existing = lcFindExe();
+
+    if (existing) return existing;
+
+    if (process.platform !== "win32") throw new Error("Встроенный лаунчер поддерживается только на Windows.");
+    if (process.arch === "arm64") throw new Error("Для Windows на ARM встроенный лаунчер пока не поддерживается.");
+
+    if (!/^[0-9a-f]{64}$/i.test(PINECONE_SHA256)) {
+        throw new Error("В приложении не задана контрольная сумма лаунчера (PINECONE_SHA256 в main.js). Обратитесь к Архонту.");
+    }
+
+    lcEnsureDirs();
+
+    const zip = path.join(lcDownloadsDir(), `PineconeMC-${PINECONE_VERSION}.zip`);
+    const response = await fetch(PINECONE_ZIP_URL, { redirect: "follow", signal: AbortSignal.timeout(15 * 60 * 1000) });
+
+    if (!hostAllowed(response.url || PINECONE_ZIP_URL, ["github.com", "githubusercontent.com"])) {
+        throw new Error("Загрузка лаунчера перенаправлена на неизвестный адрес и остановлена.");
+    }
+
+    if (!response.ok || !response.body) throw new Error(`Не удалось скачать лаунчер (${response.status}).`);
+
+    const total = Number(response.headers.get("content-length")) || 0;
+    const hash = bdCrypto.createHash("sha256");
+
+    let received = 0;
+    let last = 0;
+
+    const counter = new bdTransform({
+        transform(chunk, encoding, callback) {
+            hash.update(chunk);
+            received += chunk.length;
+
+            if (Date.now() - last > 120) {
+                last = Date.now();
+                sendBuildsProgress({ id: progressId, phase: "launcher", received, total });
+            }
+
+            callback(null, chunk);
+        }
+    });
+
+    try {
+        await bdPipeline(bdReadable.fromWeb(response.body), counter, fs.createWriteStream(zip));
+
+        if (hash.digest("hex").toLowerCase() !== PINECONE_SHA256.toLowerCase()) {
+            throw new Error("Контрольная сумма лаунчера не совпала. Установка остановлена.");
+        }
+
+        sendBuildsProgress({ id: progressId, phase: "extract" });
+
+        const temp = path.join(lcRoot(), "pinecone.tmp");
+
+        fs.rmSync(temp, { recursive: true, force: true });
+
+        await lcExtract(zip, temp);
+        lcFlatten(temp);
+
+        fs.mkdirSync(lcPrismDir(), { recursive: true });
+
+        for (const name of fs.readdirSync(temp)) {
+            const target = path.join(lcPrismDir(), name);
+
+            fs.rmSync(target, { recursive: true, force: true });
+            fs.renameSync(path.join(temp, name), target);
+        }
+
+        fs.rmSync(temp, { recursive: true, force: true });
+
+        // Режим портативной установки: всё хранится рядом с лаунчером
+        const portable = path.join(lcPrismDir(), "portable.txt");
+
+        if (!fs.existsSync(portable)) fs.writeFileSync(portable, "");
+    }
+    finally {
+        try { fs.unlinkSync(zip); } catch { }
+    }
+
+    const exe = lcFindExe();
+
+    if (!exe) throw new Error("В скачанном лаунчере не найден исполняемый файл.");
+
+    return exe;
+}
+
+/* ---------------- проверка файлов сборки ---------------- */
+
+function lcGameDir(instanceDir) {
+    for (const name of [".minecraft", "minecraft"]) {
+        const full = path.join(instanceDir, name);
+
+        if (fs.existsSync(full)) return full;
+    }
+
+    return null;
+}
+
+function lcWalk(dir) {
+    const out = {};
+
+    const walk = (current, relative) => {
+        let entries;
+
+        try {
+            entries = fs.readdirSync(current, { withFileTypes: true });
+        }
+        catch {
+            return;
+        }
+
+        for (const entry of entries) {
+            const full = path.join(current, entry.name);
+            const rel = relative ? relative + "/" + entry.name : entry.name;
+
+            if (entry.isDirectory()) {
+                walk(full, rel);
+            }
+            else if (entry.isFile() && !/^(thumbs\.db|\.ds_store|desktop\.ini)$/i.test(entry.name)) {
+                try {
+                    out[rel] = fs.statSync(full).size;
+                }
+                catch { }
+            }
+        }
+    };
+
+    walk(dir, "");
+
+    return out;
+}
+
+function lcSnapshot(gameDir) {
+    const snapshot = {};
+
+    for (const { dir } of LC_CHECKED) {
+        snapshot[dir] = lcWalk(path.join(gameDir, dir));
+    }
+
+    return snapshot;
+}
+
+function lcVerify(record) {
+    const game = lcGameDir(path.join(lcInstancesDir(), record.folder));
+
+    if (!game) return { ok: false, missing: 0, changed: 0, extra: 0, signature: "no-game", message: "Папка игры не найдена." };
+
+    const now = lcSnapshot(game);
+    const was = record.files || {};
+    const problems = [];
+
+    let missing = 0;
+    let changed = 0;
+    let extra = 0;
+
+    for (const { dir, strictExtras } of LC_CHECKED) {
+        const before = was[dir] || {};
+        const after = now[dir] || {};
+
+        for (const key of Object.keys(before)) {
+            if (!(key in after)) {
+                missing += 1;
+                problems.push(`-${dir}/${key}`);
+            }
+            else if (after[key] !== before[key]) {
+                changed += 1;
+                problems.push(`~${dir}/${key}`);
+            }
+        }
+
+        if (strictExtras) {
+            for (const key of Object.keys(after)) {
+                if (!(key in before)) {
+                    extra += 1;
+                    problems.push(`+${dir}/${key}`);
+                }
+            }
+        }
+    }
+
+    const parts = [];
+
+    if (missing) parts.push(`удалено файлов: ${missing}`);
+    if (changed) parts.push(`изменено: ${changed}`);
+    if (extra) parts.push(`лишних модов: ${extra}`);
+
+    return {
+        ok: problems.length === 0,
+        missing,
+        changed,
+        extra,
+        signature: bdCrypto.createHash("sha1").update(problems.sort().join("\n")).digest("hex"),
+        message: parts.length ? parts.join(", ") + "." : ""
+    };
+}
+
+/* ---------------- установка и обновление ---------------- */
+
+// Rebuild the exported instance in staging. Reuse local files only after verifying their hash.
+async function lcRebuildPatch(zip,temp,previous,signal) {
+    const entries=zipEntryNames(zip);
+    if(!entries.includes("manifest.json") || entries.some(n=>!/^(\d+|manifest\.json)$/.test(n))) throw Error("Invalid patch");
+    const parts=path.join(temp,"parts"), root=path.join(temp,"instance");
+    await lcExtract(zip,parts);
+    const list=JSON.parse(fs.readFileSync(path.join(parts,"manifest.json"),"utf8"));
+    if(!Array.isArray(list) || list.length>200000) throw Error("Invalid manifest");
+    const base=fs.realpathSync(previous)+path.sep;
+    const seen=new Set();
+    for(const [i,row] of list.entries()) {
+        signal.throwIfAborted();
+        const [name,digest,reuse]=row;
+        if(!name || /[\\:<>"|?*\x00-\x1f]/.test(name) || name.split("/").some(n=>!n || /[. ]$/.test(n) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(n)) ||
+           seen.has(name.toLowerCase()) || !/^[a-f0-9]{64}$/.test(digest)) throw Error("Invalid path or hash");
+        seen.add(name.toLowerCase());
+        const from=reuse?fs.realpathSync(path.join(previous,name)):path.join(parts,String(i));
+        if((reuse && !from.startsWith(base)) || !fs.lstatSync(from).isFile()) throw Error("Invalid source");
+        const dest=path.join(root,name);
+        fs.mkdirSync(path.dirname(dest),{recursive:true});
+        await fs.promises.copyFile(from,dest,fs.constants.COPYFILE_EXCL);
+        const hash=bdCrypto.createHash("sha256");
+        for await(const chunk of fs.createReadStream(dest,{signal})) hash.update(chunk);
+        if(hash.digest("hex")!==digest) throw Error("Patch mismatch");
+    }
+    if(!seen.has("instance.cfg") || !lcGameDir(root)) throw Error("Incomplete instance");
+    return root;
+}
+
+async function lcStage(id,info,controller,zip,temp,finalDir) {
+    const old=lcReadState().builds[id];
+    if(old && info.patchFrom && info.patchFrom===old.updatedAt && fs.existsSync(finalDir)){
+        try {
+            const data=await buildsJson("/api/builds/link?id="+encodeURIComponent(id));
+            if(!data.patch || data.patch.from!==old.updatedAt || data.updatedAt!==info.updatedAt) throw Error("Patch expired");
+            const source=await openLinkStream(parseBuildLink(data.patch.url),controller.signal,false);
+            await saveBuildSource(source,zip,{sha256:data.patch.sha256},id,controller);
+            sendBuildsProgress({id,phase:"extract"});
+            return await lcRebuildPatch(zip,temp,finalDir,controller.signal);
+        } catch(e) {
+            controller.signal.throwIfAborted();
+            log.warn("Patch unavailable, downloading full build",e.code || "mismatch");
+            fs.rmSync(temp,{recursive:true,force:true});
+        }
+    }
+    for(let attempt=0;attempt<3;attempt++){
+        try{
+            const source=await openBuildSource(id,info,controller);
+            await saveBuildSource(source,zip,info,id,controller);
+            break;
+        }catch(e){
+            if(attempt===2 || controller.signal.aborted || !/ECONN|ETIMEDOUT|network|fetch failed|interrupted|terminated|socket|ERR_|прерва|контрольная сумма|не архив/i.test(e.message+" "+e.code))throw e;
+            await new Promise(resolve=>setTimeout(resolve,1000*(attempt+1)));
+        }
+    }
+    sendBuildsProgress({id,phase:"extract"});
+    const names=zipEntryNames(zip);
+    lcAssertSafeNames(names);
+    const prefix=lcFindInstanceRoot(names);
+    if(prefix===null) throw Error("Архив не содержит instance.cfg. Используйте экспорт экземпляра лаунчера.");
+    await lcExtract(zip,temp);
+    return prefix?path.join(temp,prefix):temp;
+}
+
+
+async function lcInstall(id, controller) {
+    const list = await buildsJson("/api/builds/list");
+    const info = (list.builds || []).find(item => item.id === id);
+
+    if (!info) throw new Error("Эта сборка больше недоступна.");
+
+    await lcEnsureLauncher(id);
+
+    lcEnsureDirs();
+
+    const zip = path.join(lcDownloadsDir(), `${id}.zip.part`);
+
+    try {
+        const folder = `skynix-${id}`;
+        const temp = path.join(lcInstancesDir(), `.tmp-${id}`);
+        const oldDir = path.join(lcInstancesDir(), `.old-${id}`);
+        const finalDir = path.join(lcInstancesDir(), folder);
+
+        fs.rmSync(temp, { recursive: true, force: true });
+        if(fs.existsSync(oldDir) && !fs.existsSync(finalDir)) fs.renameSync(oldDir,finalDir);
+        const newRoot=await lcStage(id,info,controller,zip,temp,finalDir);
+        controller.signal.throwIfAborted();
+
+        if (!fs.existsSync(path.join(newRoot, "instance.cfg"))) throw new Error("После распаковки не найден instance.cfg.");
+
+        const newGame = lcGameDir(newRoot);
+
+        if (!newGame) throw new Error("В экземпляре нет папки .minecraft.");
+
+        const existed = fs.existsSync(finalDir);
+
+        try {
+            if (existed) {
+                // Данные игрока (миры, настройки, скриншоты) переносим в новую версию
+                const oldGame = lcGameDir(finalDir);
+
+                if (oldGame) {
+                    for (const name of LC_KEEP) {
+                        const from = path.join(oldGame, name);
+
+                        if (!fs.existsSync(from)) continue;
+
+                        const to = path.join(newGame, name);
+
+                        fs.rmSync(to, { recursive: true, force: true });
+                        fs.cpSync(from, to, {recursive:true,verbatimSymlinks:true});
+                    }
+                }
+
+                controller.signal.throwIfAborted();
+                fs.rmSync(oldDir,{recursive:true,force:true});
+                fs.renameSync(finalDir, oldDir);
+            }
+
+            fs.renameSync(newRoot, finalDir);
+        }
+        catch (error) {
+            if (existed && fs.existsSync(oldDir) && !fs.existsSync(finalDir)) {
+                try { fs.renameSync(oldDir, finalDir); } catch { }
+            }
+
+            throw new Error("Не удалось заменить файлы сборки. Закройте игру и повторите. (" + (error && error.code || error.message) + ")");
+        }
+
+        fs.rmSync(temp, { recursive: true, force: true });
+        fs.rmSync(oldDir, { recursive: true, force: true });
+
+        const state = lcReadState();
+        const game = lcGameDir(finalDir);
+
+        state.builds[id] = {
+            id,
+            name: info.name,
+            version: info.version,
+            mc: info.mc,
+            loader: info.loader,
+            updatedAt: info.updatedAt,
+            installedAt: new Date().toISOString(),
+            folder,
+            files: game ? lcSnapshot(game) : {},
+            accepted: ""
+        };
+
+        lcWriteState(state);
+
+        return { id, name: info.name, version: info.version };
+    }
+    catch (error) {
+        if (controller.signal.aborted || (error && error.name === "AbortError")) {
+            throw new Error("Установка отменена.");
+        }
+
+        throw friendlyNetworkError(error);
+    }
+    finally {
+        try { fs.unlinkSync(zip); } catch { }
+    }
+}
+
+function lcHasAccount() {
+    try {
+        const data = JSON.parse(fs.readFileSync(path.join(lcPrismDir(), "accounts.json"), "utf8"));
+
+        return Array.isArray(data.accounts) && data.accounts.length > 0;
+    }
+    catch {
+        return false;
+    }
+}
+
+function lcSpawnDetached(exe, args) {
+    return new Promise((resolve, reject) => {
+        let child;
+
+        try {
+            child = lcSpawn(exe, args, { cwd: lcPrismDir(), detached: true, stdio: "ignore" });
+        }
+        catch (error) {
+            reject(error);
+            return;
+        }
+
+        child.once("error", reject);
+        child.once("spawn", () => {
+            child.unref();
+            resolve();
+        });
+    });
+}
+
+function lcCheckId(id) {
+    if (!BUILD_ID_RE.test(String(id))) throw new Error("Некорректная сборка.");
+}
+
+// Скин игрока для 3D-просмотра на главной. Скачиваем в приложении (без ограничений CORS),
+// принимаем только настоящий PNG 64x64 или 64x32 небольшого размера.
+// Какой сервис скинов использует ваш сервер, подставьте в SKIN_URL ({nick} заменяется на ник).
+const SKIN_URL = "https://skinsystem.ely.by/skins/{nick}.png";
+const skinCache = new Map();
+
+ipcMain.handle("skin-get", async (event,nick,source="ely") => {
+    const name = String(nick || "");
+
+    if (!/^[A-Za-z0-9_]{3,16}$/.test(name)) return null;
+
+    const hit = skinCache.get(source+":"+name.toLowerCase());
+
+    if (hit && hit.until > Date.now()) return hit.value;
+
+    let value = null;
+
+    try {
+        const response = await fetch(await skyTexture(source,name), {
+            redirect: "follow",
+            signal: AbortSignal.timeout(8000)
+        });
+
+        if (response.ok) {
+            const bytes = Buffer.from(await response.arrayBuffer());
+            const png = bytes.length > 100 && bytes.length < 100 * 1024 &&
+                bytes.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+            if (png) {
+                const width = bytes.readUInt32BE(16);
+                const height = bytes.readUInt32BE(20);
+
+                if (width === 64 && (height === 64 || height === 32)) {
+                    value = "data:image/png;base64," + bytes.toString("base64");
+                }
+            }
+        }
+    }
+    catch {
+        value = null;
+    }
+
+    skinCache.set(source+":"+name.toLowerCase(), { value, until: Date.now() + (value ? 10 * 60 * 1000 : 2 * 60 * 1000) });
+
+    return value;
+});
+
+ipcMain.handle("launcher-state", async () => {
+    const allowed=discordSession?.status==="member"?null:new Set(((await buildsJson("/api/builds/list")).builds||[]).map(x=>x.id));
+    const state = lcReadState();
+
+    return {
+        supported: process.platform === "win32",
+        ready: Boolean(lcFindExe()),
+        root: lcRoot(),
+        installed: Object.values(state.builds).filter(x=>!allowed||allowed.has(x.id)).map(record => ({
+            id: record.id,
+            name: record.name,
+            version: record.version,
+            mc: record.mc,
+            loader: record.loader,
+            updatedAt: record.updatedAt,
+            installedAt: record.installedAt
+        }))
+    };
+});
+
+ipcMain.handle("launcher-install", async (event, id) => {
+    lcCheckId(id);
+
+    if (buildDownloads.has(id)) throw new Error("Эта сборка уже устанавливается или скачивается.");
+
+    const controller = new AbortController();
+
+    buildDownloads.set(id, controller);
+
+    try {
+        return await lcInstall(id, controller);
+    }
+    finally {
+        buildDownloads.delete(id);
+    }
+});
+
+ipcMain.handle("launcher-play", async (event, id, options) => {
+    lcCheckId(id);
+
+    const ignore = new Set(Array.isArray(options && options.ignore) ? options.ignore : []);
+    const state = lcReadState();
+    const record = state.builds[id];
+
+    if (!record) throw new Error("Сборка не установлена.");
+
+    const exe = lcFindExe();
+    const instanceDir = path.join(lcInstancesDir(), record.folder);
+
+    if (!exe) throw new Error("Лаунчер не найден. Установите сборку заново.");
+    if (!fs.existsSync(path.join(instanceDir, "instance.cfg"))) throw new Error("Файлы сборки не найдены. Установите её заново.");
+
+    // Одна проверка каталога: снята ли сборка с поддержки и вышло ли обновление
+    let info = null;
+    let catalogOk = false;
+
+    try {
+        const list = await buildsJson("/api/builds/list");
+
+        info = (list.builds || []).find(item => item.id === id) || null;
+        catalogOk = true;
+    }
+    catch {
+        // нет сети или сервер недоступен: играем с тем, что есть
+    }
+
+    if(discordSession?.status!=="member" && !info)throw Error("Не удалось подтвердить доступ к сборке.");
+    if(catalogOk && !info){const identity=await fetch(WORKER_URL+"/api/discord/whoami",{headers:buildsHeaders()});if(!identity.ok||(await identity.json()).status!=="member")throw Error("Нет доступа к сборке.");}
+    if (catalogOk && !info && !ignore.has("removed")) {
+        return {
+            status: "confirm",
+            reason: "removed",
+            message: `Сборка «${record.name}» больше не поддерживается SkyNix. Хотите её запустить?`
+        };
+    }
+
+    if (info && Date.parse(info.updatedAt) > Date.parse(record.updatedAt) && !ignore.has("update")) {
+        return {
+            status: "confirm",
+            reason: "update",
+            message: `Для сборки «${record.name}» вышло обновление.`
+        };
+    }
+
+    const check = lcVerify(record);
+
+    if (!check.ok) {
+        if (ignore.has("modified")) {
+            // Игрок выбрал «играть как есть»: больше не спрашиваем про эти же изменения
+            record.accepted = check.signature;
+            lcWriteState(state);
+        }
+        else if (record.accepted !== check.signature) {
+            return {
+                status: "confirm",
+                reason: "modified",
+                message: `Файлы сборки «${record.name}» отличаются от оригинала: ${check.message}`
+            };
+        }
+    }
+
+    if (!lcHasAccount()) {
+        await lcSpawnDetached(exe, ["--dir", lcPrismDir()]);
+
+        return {
+            status: "account",
+            message:
+                "Откроется лаунчер. Войдите в аккаунт (Ely.by или Microsoft) в меню аккаунтов, " +
+                "закройте окно лаунчера и нажмите «Играть» ещё раз."
+        };
+    }
+
+    const args = ["--dir", lcPrismDir(), "--launch", record.folder];
+
+    if (LAUNCHER_JOIN_SERVER) args.push("--server", LAUNCHER_JOIN_SERVER);
+
+    await lcSpawnDetached(exe, args);
+
+    const afterLaunch = readSettings().onGameLaunch;
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        if (afterLaunch === "minimize") mainWindow.minimize();
+        else if (afterLaunch === "tray") mainWindow.hide();
+    }
+
+    return { status: "started" };
+});
+
+// Открыть лаунчер, чтобы войти в аккаунт или сменить его
+ipcMain.handle("launcher-accounts", async () => {
+    const exe = lcFindExe();
+
+    if (!exe) throw new Error("Лаунчер ещё не установлен: сначала установите любую сборку.");
+
+    await lcSpawnDetached(exe, ["--dir", lcPrismDir()]);
+
+    return true;
+});
+
+ipcMain.handle("launcher-remove", async (event, id) => {
+    lcCheckId(id);
+
+    const state = lcReadState();
+    const record = state.builds[id];
+
+    if (!record) return true;
+
+    const dir = path.join(lcInstancesDir(), record.folder);
+
+    if (!/^skynix-[a-z0-9-]{4,40}$/.test(record.folder) || !dir.startsWith(lcInstancesDir() + path.sep)) {
+        throw new Error("Некорректная папка сборки.");
+    }
+
+    try {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+    catch {
+        throw new Error("Не удалось удалить файлы. Закройте игру и повторите.");
+    }
+
+    delete state.builds[id];
+    lcWriteState(state);
+
+    return true;
+});
+
+ipcMain.handle("launcher-open-folder", async (event, id) => {
+    lcCheckId(id);
+
+    const record = lcReadState().builds[id];
+
+    if (!record) throw new Error("Сборка не установлена.");
+
+    const dir = path.join(lcInstancesDir(), record.folder);
+
+    if (!fs.existsSync(dir)) throw new Error("Папка сборки не найдена.");
+
+    const error = await shell.openPath(lcGameDir(dir) || dir);
+
+    if (error) throw new Error(error);
 
     return true;
 });
@@ -4911,6 +6159,8 @@ function shootsSeenPath() {
 }
 
 function showShootToast(title, body) {
+    if (!notifyAllowed("shoots")) return;
+
     try {
         if (!Notification.isSupported()) return;
 
@@ -4918,6 +6168,7 @@ function showShootToast(title, body) {
         const iconPath = path.join(__dirname, "assets", "icon.ico");
         if (fs.existsSync(iconPath)) options.icon = iconPath;
 
+        options.silent = notifySilent();
         const toast = new Notification(options);
 
         toast.on("click", () => {
@@ -5016,6 +6267,8 @@ function readNewsSeen() {
 }
 
 function showNewsToast(item) {
+    if (!notifyAllowed("news")) return;
+
     try {
         if (!Notification.isSupported()) return;
 
@@ -5031,6 +6284,7 @@ function showNewsToast(item) {
         const iconPath = path.join(__dirname, "assets", "icon.ico");
         if (fs.existsSync(iconPath)) options.icon = iconPath;
 
+        options.silent = notifySilent();
         const toast = new Notification(options);
 
         toast.on("click", () => {
@@ -5096,3 +6350,56 @@ ipcMain.handle("application-replies-get", async () => {
         return { items: [], error: String(error && error.message || error) };
     }
 });
+let stopHost;
+const hostFile=()=>path.join(app.getPath("userData"),"local-host.bin");
+function readHost(){
+    if(!fs.existsSync(hostFile()))return {};
+    return JSON.parse(safeStorage.decryptString(fs.readFileSync(hostFile())));
+}
+function runHost(cfg){
+    if(stopHost)stopHost();
+    stopHost=require("./host-agent/host-agent.js")(cfg);
+}
+app.whenReady().then(()=>{try{const cfg=readHost();if(cfg.serverDir)runHost(cfg)}catch{log.warn("Агент не запущен")}});
+ipcMain.handle("host-local",async(event,op,data)=>{
+    if(!isBuildsArchon() || event.sender!==mainWindow?.webContents)throw Error("Только Архонт");
+    if(op==="stop"){stopHost?.();stopHost=null;fs.rmSync(hostFile(),{force:true});return {text:"Агент отключён."}}
+    if(op==="pick"){
+        const r=await dialog.showOpenDialog(mainWindow,{properties:["openFile"],filters:[{name:"start.bat",extensions:["bat"]}]});
+        return {file:r.filePaths[0]};
+    }
+    const old=readHost();
+    if(op==="read")return old.serverDir?{file:path.join(old.serverDir,"start.bat"),text:"Агент настроен. RCON "+(old.rcon?"включён":"не настроен")}:{};
+    const identity=await fetch(WORKER_URL+"/api/discord/whoami",{headers:buildsHeaders(),signal:AbortSignal.timeout(15000)});
+    if(!identity.ok || (await identity.json()).role!=="Архонт")throw Error("Не удалось подтвердить роль Архонта");
+    const file=String(data.file||"").trim();
+    if(!/^[a-z]:[\\/]/i.test(file)||path.basename(file).toLowerCase()!=="start.bat"||!fs.statSync(file).isFile())throw Error("Укажите локальный файл start.bat");
+    const serverDir=path.dirname(file),prop=path.join(serverDir,"server.properties");
+    const p=Object.fromEntries((fs.existsSync(prop)?fs.readFileSync(prop,"utf8"):"").split(/\r?\n/).filter(x=>x.includes("=")).map(x=>[x.split("=")[0].trim(),x.slice(x.indexOf("=")+1).trim()]));
+    const hostKey=data.key.trim()||old.hostKey;
+    if(!hostKey||hostKey.length<20)throw Error("Укажите HOST_KEY длиной от 20 символов");
+    const password=data.password||p["rcon.password"]||(old.serverDir===serverDir&&old.rcon?.password);
+    const cfg={workerUrl:WORKER_URL,hostKey,serverDir,startCommand:"start.bat",port:+p["server-port"]||25565,logDir:app.getPath("userData"),stopWaitSeconds:90,minPollMs:10000,maxPollMs:300000,
+        rcon:password&&p["enable-rcon"]!=="false"?{host:"127.0.0.1",port:+p["rcon.port"]||25575,password}:null};
+    const confirm=await dialog.showMessageBox(mainWindow,{type:"question",buttons:["Отмена","Подключить"],defaultId:0,cancelId:0,message:"Разрешить агенту запускать этот файл по команде Архонта?",detail:file});
+    if(confirm.response!==1)return {};
+    fs.writeFileSync(hostFile(),safeStorage.encryptString(JSON.stringify(cfg)));runHost(cfg);
+    return {text:"Агент запущен. "+(cfg.rcon?"RCON настроен.":"Для остановки включите RCON в server.properties.")};
+});
+
+async function skyTexture(source,name){
+    if(source==="tl")return "https://auth.tlauncher.org/skin/fileservice/skins/skin_"+name+".png";
+    if(source!=="official")return "https://skinsystem.ely.by/skins/"+name+".png";
+    const load=async url=>{
+        const http=typeof window!=="undefined"&&window.Capacitor?.Plugins?.CapacitorHttp;
+        if(http)return (await http.get({url,responseType:"json",connectTimeout:8000,readTimeout:8000})).data;
+        const r=await fetch(url,{signal:AbortSignal.timeout(8000)});
+        if(!r.ok)throw Error("Minecraft");return r.json();
+    };
+    const {id}=await load("https://api.minecraftservices.com/minecraft/profile/lookup/name/"+name);
+    if(!/^[a-f0-9]{32}$/i.test(id))throw Error("Minecraft ID");
+    const profile=await load("https://sessionserver.mojang.com/session/minecraft/profile/"+id);
+    const skin=JSON.parse(atob(profile.properties.find(p=>p.name==="textures").value)).textures.SKIN.url;
+    if(!/^https?:\/\/textures\.minecraft\.net\/texture\/[a-f0-9]+$/i.test(skin))throw Error("Minecraft skin");
+    return skin.replace("http:","https:");
+}

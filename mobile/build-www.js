@@ -29,9 +29,9 @@ if (firstScript === -1) {
 }
 
 const inject =
-    "<style>html,body{overscroll-behavior:none;-webkit-tap-highlight-color:transparent}" +
+    "<style>html,body{overscroll-behavior:none;touch-action:pan-y pinch-zoom;-webkit-tap-highlight-color:transparent}" +
     "body{padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}</style>\n" +
-    "<script>window.SKYNIX_MOBILE = true;</script>\n" +
+    "<script>window.SKYNIX_MOBILE = true;window.skyFirebase = " + fs.existsSync(path.join(__dirname,'google-services.json')) + ";</script>\n" +
     '<script src="mobile-bridge.js"></script>\n';
 
 html = html.slice(0, firstScript) + inject + html.slice(firstScript);

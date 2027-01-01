@@ -2,3 +2,17 @@ node_modules/
 dist/
 .env
 *.log
+**/google-services.json
+**/agent-config.json
+*.jks
+*.keystore
+*.pem
+*.p12
+*.rar
+*.zip
+*.exe
+cloudflare/
+host-agent/*
+!host-agent/host-agent.js
+!host-agent/README.md
+!host-agent/agent-config.example.json

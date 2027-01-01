@@ -1,12 +1,12 @@
 {
   "name": "skynix",
-  "version": "2.3.1",
+  "version": "27.0.0",
   "description": "Official SkyNix application",
   "main": "main.js",
   "author": "Senya Melnik",
   "scripts": {
     "start": "electron .",
-    "build": "electron-builder --win",
+    "build": "electron-builder --win --publish never",
     "release": "electron-builder --win --publish always"
   },
   "devDependencies": {
@@ -17,15 +17,18 @@
   "dependencies": {
     "electron-log": "^5.4.4",
     "electron-updater": "^6.6.2",
-    "megajs": "^1.3.10"
+    "megajs": "^1.3.10",
+    "undici": "^6.29.0"
   },
   "build": {
     "appId": "work.skynix.app",
+    "artifactName": "SkyNix-Setup-${version}.${ext}",
     "productName": "SkyNix",
     "files": [
       "main.js",
       "index.html",
-      "assets/**/*"
+      "assets/**/*",
+      "host-agent/host-agent.js"
     ],
     "protocols": [
       {
@@ -36,6 +39,7 @@
       }
     ],
     "win": {
+      "icon": "assets/icon.ico",
       "target": "nsis"
     },
     "nsis": {
@@ -47,6 +51,9 @@
       "owner": "SenyaMelnik",
       "repo": "SkyNix"
     },
-    "afterPack": "scripts/fuses.js"
+    "afterPack": "scripts/fuses.js",
+    "directories": {
+      "output": "dist/27.0.0-update"
+    }
   }
 }

@@ -1,0 +1,13 @@
+{
+  "workerUrl": "https://discord.skynix.workers.dev",
+  "hostKey": "ВСТАВЬТЕ_ДЛИННЫЙ_СЛУЧАЙНЫЙ_КЛЮЧ_ИЗ_30_И_БОЛЕЕ_СИМВОЛОВ",
+  "serverDir": "C:\\Servers\\SkyNix",
+  "startCommand": "start.bat",
+  "port": 25565,
+  "rcon": {
+    "host": "127.0.0.1",
+    "port": 25575,
+    "password": "ПАРОЛЬ_RCON_ИЗ_server.properties"
+  },
+  "stopWaitSeconds": 90
+}

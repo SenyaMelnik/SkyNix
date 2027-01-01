@@ -9,8 +9,8 @@ const manifestPath = path.join(android, "app", "src", "main", "AndroidManifest.x
 const gradlePath = path.join(android, "app", "build.gradle");
 const resDir = path.join(android, "app", "src", "main", "res");
 
-const version = process.env.VERSION || "1.0.0";
-const versionCode = process.env.VERSION_CODE || "1";
+const version = process.env.VERSION || "27.0.0";
+const versionCode = process.env.VERSION_CODE || "270000";
 
 // ---- AndroidManifest.xml ----
 let manifest = fs.readFileSync(manifestPath, "utf8");
@@ -71,3 +71,6 @@ if (fs.existsSync(iconsDir)) {
 }
 
 console.log("Android настроен: версия", version, "код", versionCode);
+
+const google = path.join(__dirname, "google-services.json");
+if (fs.existsSync(google)) fs.copyFileSync(google,path.join(android,"app","google-services.json"));
